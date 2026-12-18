@@ -1,0 +1,1357 @@
+#include <cmath>
+#include <cstdio>
+#include <string>
+
+#include "ap_state.h"
+#include "flyby_bank.h"
+#include "fpln.h"
+#include "guidance.h"
+#include "offset.h"
+#include "offset_geom.h"
+#include "vnav.h"
+#include "vnav_core.h"
+
+namespace {
+
+int failures = 0;
+
+void Check(bool condition, const char* message) {
+    if (!condition) {
+        std::fprintf(stderr, "FAIL: %s\n", message);
+        ++failures;
+    }
+}
+
+void Near(double actual, double expected, double tolerance, const char* message) {
+    if (!(std::abs(actual - expected) <= tolerance)) {
+        std::fprintf(stderr, "FAIL: %s (actual %.6f expected %.6f)\n",
+                     message, actual, expected);
+        ++failures;
+    }
+}
+
+a333::FplnItem ParseWaypoint(const std::string& row) {
+    const a333::FplnPage page = a333::ParseFpln({" FROM  TEST", row});
+    Check(page.items.size() == 1 && !page.items[0].leg,
+          "test row must parse as one waypoint");
+    return page.items.empty() ? a333::FplnItem{} : page.items[0];
+}
+
+void TestSplitLegAcrossPseudoWaypoint() {
+    // Live 2026-12-15: the A330 CDU splits IDBON -> LS983 around (T/C) into a
+    // 9 NM continuation row and a "TRK070 1" row.  Keeping them apart made the
+    // 1 NM fragment the whole leg, the exit fix was projected 1 NM ahead, the
+    // track "passed" it immediately and the aircraft turned to the next leg.
+    auto page = a333::ParseFpln({
+        " FROM  TEST",
+        "IDBON   1046  .80/*FL324",
+        "                  9",
+        "(T/C)   1047  .80/ FL341",
+        " DEP28R TRK070\xC2\xB0   1",
+        "LS983   1047  .80/ FL3",
+    });
+    int legs = 0;
+    int legDist = 0;
+    int legCourse = 0;
+    for (const auto& item : page.items) {
+        if (!item.leg) continue;
+        ++legs;
+        legDist = item.dist;
+        legCourse = item.course;
+    }
+    Check(legs == 1, "a leg split by (T/C) must become one leg item");
+    Check(legDist == 10, "split IDBON->LS983 must add 9 + 1 NM");
+    Check(legCourse == 70, "split leg must keep the printed TRK070");
+
+    auto arcPage = a333::ParseFpln({
+        " FROM  TEST",
+        "LS821   1045 *297/ FL3",
+        " 20 ARC BRG085\xC2\xB0   1",
+        "IDBON   1046  .80/*FL324",
+        "                  9",
+        "(T/C)   1047  .80/ FL341",
+        " DEP28R TRK070\xC2\xB0   1",
+        "LS983   1047  .80/ FL3",
+    });
+    legs = 0;
+    bool arc = false;
+    double radius = 0.0;
+    int arcDist = 0;
+    int mergedDist = 0;
+    int mergedCourse = 0;
+    for (const auto& item : arcPage.items) {
+        if (!item.leg) continue;
+        ++legs;
+        if (item.arc) {
+            arc = true;
+            radius = item.arcRadiusNm;
+            arcDist = item.dist;
+        } else {
+            mergedDist = item.dist;
+            mergedCourse = item.course;
+        }
+    }
+    // The ARC row above IDBON prints the REMAINING arc distance (it is the
+    // active leg), so it must stay its own leg; only the (T/C) split segment
+    // (9 + 1 NM) joins.
+    Check(legs == 2 && arc && radius == 20.0 && arcDist == 1,
+          "an ARC row stays its own leg and keeps its radius");
+    Check(mergedDist == 10 && mergedCourse == 70,
+          "the (T/C) split below IDBON must still join into 10 NM / TRK070");
+
+    // Descent legs are split at (T/D) the same way; it must join too.
+    auto tdPage = a333::ParseFpln({
+        " FROM  TEST",
+        "ALPHA   0700  250/ 8000",
+        " TRK200   3",
+        "(T/D)   0701  250/ 3000",
+        " TRK200   2",
+        "BRAVO   0702  250/ 3000",
+    });
+    legs = 0;
+    legDist = 0;
+    for (const auto& item : tdPage.items) {
+        if (!item.leg) continue;
+        ++legs;
+        legDist = item.dist;
+    }
+    Check(legs == 1 && legDist == 5,
+          "a leg split by (T/D) must join into 3 + 2 NM");
+
+    // A discontinuity is NOT a pseudo-waypoint split: two separate legs must
+    // stay separate (normal approach procedures put one between STAR and APP).
+    auto discPage = a333::ParseFpln({
+        " FROM  TEST",
+        " TRK180   4",
+        "DISCONTINUITY - LNAV",
+        " TRK090   5",
+        "BRAVO   0702  180/ 2000",
+    });
+    legs = 0;
+    for (const auto& item : discPage.items) {
+        if (item.leg) ++legs;
+    }
+    Check(legs == 2, "a discontinuity between legs must not merge them");
+
+    // Offset annotation rows ("<-NIVIK BRG118 15") print the marker bearing,
+    // not the leg course; the route continues on the previous course.
+    auto offsetPage = a333::ParseFpln({
+        " FROM  TEST",
+        "WY      0547  250/* 8000",
+        " NIKE  TRK338\xC2\xB0   7",
+        "HC602   0549  250/* 8000",
+        " \xE2\x86\x90NIVIK BRG118\xC2\xB0  15",
+        "HC212   0552  250/* 8000",
+    });
+    int firstCourse = 0;
+    int secondCourse = 0;
+    legs = 0;
+    for (const auto& item : offsetPage.items) {
+        if (!item.leg) continue;
+        ++legs;
+        if (legs == 1) firstCourse = item.course;
+        if (legs == 2) secondCourse = item.course;
+    }
+    Check(legs == 2 && firstCourse == 338 && secondCourse == 338,
+          "an offset marker row must keep the previous leg course");
+
+    // (DECEL) is a vertical-profile annotation on approach: it must never
+    // become a waypoint and a leg split around it must join.
+    auto decelPage = a333::ParseFpln({
+        " FROM  TEST",
+        "ALPHA   0700  250/ 5000",
+        " TRK250   2",
+        "(DECEL) 0701  205/ 5546",
+        " TRK250   3",
+        "BRAVO   0702  205/ 3000",
+    });
+    legs = 0;
+    legDist = 0;
+    bool decelAsWaypoint = false;
+    for (const auto& item : decelPage.items) {
+        if (item.leg) {
+            ++legs;
+            legDist = item.dist;
+        } else if (item.ident == "(DECEL)") {
+            decelAsWaypoint = true;
+        }
+    }
+    Check(!decelAsWaypoint, "(DECEL) must not enter the waypoint list");
+    Check(legs == 1 && legDist == 5,
+          "a leg split by (DECEL) must join into 2 + 3 NM");
+}
+
+void TestOffsetPage() {
+    const a333::CduRows rows = {
+        "                 OFFSET",
+        "OFFSET                    INTC PT ANGLE",
+        "  [ 5L ]                         45\xC2\xB0",
+        "START WPT                 END WPT",
+        "  HC212                             NIVIK",
+        "                 F-PLN WPTS",
+        "  HC212",
+        "\xE2\x86\x90HC213                   HC213\xE2\x86\x92",
+        "\xE2\x86\x90NIVIK                   NIVIK\xE2\x86\x92",
+        "  \xE2\x86\x90" "ERASE                  INSERT*",
+        "",
+    };
+    const a333::OffsetSpec spec =
+        a333::OffsetParseLeftPage(rows, a333::OffsetSpec());
+    Check(spec.pageSeen, "the OFFSET page must be recognised");
+    Check(spec.insertShown && spec.armed,
+          "INSERT with distance/start/end must arm the offset");
+    Check(std::abs(spec.distNm - 5.0) < 0.01 && spec.side == 'L',
+          "the [ 5L ] bracket must parse to 5 NM left");
+    Check(spec.startWpt == "HC212" && spec.endWpt == "NIVIK",
+          "START/END WPT must come from the two columns");
+    Check(std::abs(spec.angleDeg - 45.0) < 0.1,
+          "INTC PT ANGLE must parse 45 degrees");
+
+    // The field format is "<distance><L|R>": 2L = 2 NM left, 2R = 2 NM right.
+    double d = 0.0;
+    char side = 'L';
+    Check(a333::offset_detail::ParseOffsetValue("2R", d, side) &&
+              std::abs(d - 2.0) < 0.01 && side == 'R',
+          "2R must parse to 2 NM right");
+    Check(a333::offset_detail::ParseOffsetValue(" 2 R ", d, side) &&
+              std::abs(d - 2.0) < 0.01 && side == 'R',
+          "a spaced 2 R must parse to 2 NM right");
+    Check(a333::offset_detail::ParseOffsetValue("2L", d, side) &&
+              std::abs(d - 2.0) < 0.01 && side == 'L',
+          "2L must parse to 2 NM left");
+
+    // Live 2026-12-16 20:00: once the value is entered the FMS prints it bare on
+    // the angle row (no brackets), so the bracket scan alone left the offset
+    // unarmed while the right FPLN already carried the markers.  The 24-byte
+    // CDU line cuts the two-byte UTF-8 degree sign in half: the row ends with a
+    // lone 0xC2 (raw log bytes "... 34 35 C2"), which is why "\xC2\xB0" never
+    // matched and the distance stayed 0.
+    const a333::CduRows live = {
+        "         OFFSET",
+        "OFFSET      INTCPT ANGLE",
+        "2L                   45" "\xC2",
+        "START WPT        END WPT",
+        "HC602              HC213",
+        "       F-PLN WPTS",
+        "   HC602",
+        "\xE2\x86\x90HC212            HC212\xE2\x86\x92",
+        "\xE2\x86\x90HC213            HC213",
+        "\xE2\x86\x90" "ERASE           INSER",
+        "",
+    };
+    const a333::OffsetSpec liveSpec =
+        a333::OffsetParseLeftPage(live, a333::OffsetSpec());
+    Check(liveSpec.pageSeen && liveSpec.insertShown,
+          "the live page must be recognised with INSERT");
+    Check(std::abs(liveSpec.distNm - 2.0) < 0.01 && liveSpec.side == 'L',
+          "a bare 2L on the angle row must parse to 2 NM left");
+    Check(liveSpec.startWpt == "HC602" && liveSpec.endWpt == "HC213",
+          "the live START/END WPT columns must parse");
+    Check(liveSpec.armed, "a bare distance must arm the offset");
+    Check(std::abs(liveSpec.angleDeg - 45.0) < 0.1,
+          "the live angle must parse from a truncated degree sign");
+
+    // An empty field with no brackets must not turn the angle into a distance.
+    const a333::CduRows emptyField = {
+        "         OFFSET",
+        "OFFSET      INTCPT ANGLE",
+        "                     45" "\xC2",
+        "START WPT        END WPT",
+        "HC602              HC213",
+        "\xE2\x86\x90" "ERASE           INSER",
+        "",
+    };
+    const a333::OffsetSpec emptySpec =
+        a333::OffsetParseLeftPage(emptyField, a333::OffsetSpec());
+    Check(emptySpec.distNm <= 0.0 && !emptySpec.armed,
+          "an empty offset field must not parse the angle as a distance");
+
+    // Right FPLN: "<-NIVIK" on the leg row above every offset waypoint.
+    const std::vector<std::string> fpln = {
+        " FROM  ZUUU",
+        "  \xE2\x86\x90NIVIK                     15",
+        "HC212   0008   \" / * \"",
+        "  \xE2\x86\x90NIVIK                     12",
+        "HC213   0010   \" / * \"",
+        "  TRK250   10",
+        "NIVIK   0012   \" / * \"",
+    };
+    Check(a333::OffsetMarkerCount(fpln, "NIVIK") == 2,
+          "two <-NIVIK marker rows must be counted");
+    Check(a333::OffsetMarkerCount(fpln, "HC212") == 0,
+          "a marker for another fix must not match");
+}
+
+// ---- OFFSET 航路平移几何（offset_geom.h）------------------------------------
+// 正东直线上四个航点，ALPHA 为当前航段起点、BRAVO 为活动点，三条航段。
+lvnv::RouteSnapshot MakeOffsetRoute() {
+    lvnv::RouteSnapshot r;
+    r.valid = true;
+    r.activeWpt = 1;
+    r.activeLeg = 0;
+    r.nextLeg = 1;
+    const char* ids[4] = {"ALPHA", "BRAVO", "CHARL", "DELTA"};
+    for (int i = 0; i < 4; ++i) {
+        lvnv::RouteWaypoint w;
+        w.id = ids[i];
+        w.lat = 30.0;
+        w.lon = 100.0 + 0.5 * i;
+        w.posValid = true;
+        r.wpts.push_back(w);
+        if (i > 0) {
+            lvnv::RouteLeg leg;
+            leg.firstWpt = i - 1;
+            leg.lastWpt = i;
+            r.legs.push_back(leg);
+        }
+    }
+    r.wptCount = static_cast<int>(r.wpts.size());
+    r.legCount = static_cast<int>(r.legs.size());
+    return r;
+}
+
+// 测试用的飞机位置：ALPHA 下游约 10 NM，在当前航段上。
+constexpr double kTestLat = 30.0;
+constexpr double kTestLon = 100.2;
+// 几何用例用的飞机位置：已经在偏移线上（当前航段右/左侧 2 NM），此时不插切入段，
+// 航点表就是纯平移后的航路。
+constexpr double kOnOffsetLat = 30.0 - 2.0 / 60.0;
+constexpr double kOnOffsetLeftLat = 30.0 + 2.0 / 60.0;
+
+a333::OffsetRouteResult ApplyOffset(lvnv::RouteSnapshot& r, const a333::OffsetSpec& s,
+                                    double lat = kTestLat, double lon = kTestLon,
+                                    a333::OffsetPposState* st = nullptr) {
+    static a333::OffsetPposState scratch;
+    return a333::ApplyOffsetGeometry(r, s, lat, lon, st ? *st : scratch);
+}
+
+lvnv::RouteLeg MakeOffsetRfLeg(int firstWpt, int lastWpt) {
+    lvnv::RouteLeg leg;
+    leg.firstWpt = firstWpt;
+    leg.lastWpt = lastWpt;
+    leg.rfArc = true;
+    leg.rfRadiusNm = 3.0;
+    leg.rfCenterLat = 30.0;
+    leg.rfCenterLon = 100.75;
+    leg.rfTurn = 1;                   // 右转弧
+    leg.rfRadialStartDeg = 0.0;
+    leg.rfRadialEndDeg = 90.0;
+    leg.rfTotalSweptDeg = 90.0;
+    leg.rfEntryWpt = firstWpt;
+    leg.rfEntryValid = true;
+    return leg;
+}
+
+a333::OffsetSpec MakeOffsetSpec(const char* start, const char* end, char side) {
+    a333::OffsetSpec s;
+    s.active = true;
+    s.armed = true;
+    s.distNm = 2.0;
+    s.side = side;
+    s.startWpt = start;
+    s.endWpt = end;
+    s.angleDeg = 45.0;
+    return s;
+}
+
+// 航点相对“原航点 fromIdx -> 原航点 toIdx”这条航段的横差，右为正。
+// 不能拿 ALPHA -> DELTA 的大圆当基准：同一纬度上的四个点并不在同一条大圆上，
+// 中点处大圆比纬线偏北约 0.15 NM。
+double OffsetXtkToOrigLegNm(const lvnv::RouteWaypoint& w, int fromIdx, int toIdx) {
+    const lvnv::RouteSnapshot orig = MakeOffsetRoute();
+    const auto& a = orig.wpts[static_cast<size_t>(fromIdx)];
+    const auto& b = orig.wpts[static_cast<size_t>(toIdx)];
+    return lvnv::crossTrackNm(w.lat, w.lon, a.lat, a.lon, b.lat, b.lon);
+}
+
+// 被平移航点相对“它原来所在航段”（原航点 i-1 -> 原航点 i）的横差。
+double OffsetLegXtkNm(const lvnv::RouteSnapshot& shifted, int idx) {
+    return OffsetXtkToOrigLegNm(shifted.wpts[static_cast<size_t>(idx)], idx - 1, idx);
+}
+
+bool OnOriginalRoute(const lvnv::RouteWaypoint& w, int idx) {
+    return w.lat == 30.0 && w.lon == 100.0 + 0.5 * idx && !w.synthetic;
+}
+
+// 航点沿当前航段（ALPHA -> BRAVO）方向比飞机超前多少 NM。
+double AheadOfAircraftNm(const lvnv::RouteWaypoint& w, double lat, double lon) {
+    return lvnv::alongTrackNm(w.lat, w.lon, 30.0, 100.0, 30.0, 100.5) -
+           lvnv::alongTrackNm(lat, lon, 30.0, 100.0, 30.0, 100.5);
+}
+
+void TestOffsetGeometry() {
+    // 起点固定 PPOS：当前航段及其后的航段全部平行平移；终点航点不动，最后一条航段
+    // 保持平行到 R，R → 终点 才按拦截角归航。飞机给在偏移线上（不插切入段）。
+    {
+        lvnv::RouteSnapshot r = MakeOffsetRoute();
+        const a333::OffsetRouteResult res = ApplyOffset(
+            r, MakeOffsetSpec("BRAVO", "CHARL", 'R'), kOnOffsetLat, kTestLon);
+        Check(res.status == a333::OffsetRouteStatus::Applied && res.rejoin &&
+                  res.rejoinPoint && res.startIdx == 0,
+              "an END in the table must apply the offset with a rejoin point");
+        Check(res.endIdx == 2 && res.lastShiftIdx == 1 && res.shifted == 2,
+              "every waypoint up to the one before END is shifted");
+        Check(r.wpts.size() == 5 && r.wptCount == 5 && r.legs.size() == 4 &&
+                  r.legCount == 4,
+              "the rejoin point is inserted in front of END");
+        Check(r.wpts[1].id == "BRAVO" && r.wpts[2].id == "REJN" &&
+                  r.wpts[3].id == "CHARL" && r.wpts[4].id == "DELTA",
+              "the waypoint before END keeps its place, R sits in front of END");
+        Near(OffsetXtkToOrigLegNm(r.wpts[0], 0, 1), 2.0, 0.05,
+             "the leg start is shifted 2 NM right");
+        Near(OffsetXtkToOrigLegNm(r.wpts[1], 0, 1), 2.0, 0.05,
+             "the corner before END stays 2 NM right of the leg it is on");
+        Near(OffsetXtkToOrigLegNm(r.wpts[1], 1, 2), 2.0, 0.05,
+             "and 2 NM right of the END leg: it is the parallel offset corner");
+        Near(OffsetXtkToOrigLegNm(r.wpts[2], 1, 2), 2.0, 0.05,
+             "R sits on the offset line of the END leg");
+        Near(lvnv::distanceNm(r.wpts[2].lat, r.wpts[2].lon, r.wpts[3].lat,
+                              r.wpts[3].lon),
+             2.83, 0.05, "R is d/tan(angle) before END at 2 NM lateral");
+        Near(res.rejoinDeg, 45.0, 1.0, "the rejoin leg flies at the INTC PT ANGLE");
+        Check(OnOriginalRoute(r.wpts[3], 2) && OnOriginalRoute(r.wpts[4], 3),
+              "END and the tail stay on the original route");
+        Check(!r.wpts[0].synthetic && !r.wpts[1].synthetic && !r.wpts[2].synthetic,
+              "a shifted real fix and R stay ordinary fixes (the engine rebuilds "
+              "synthetic leg starts from the FMS CDI, which would erase the offset)");
+        Check(r.legs[1].firstWpt == 1 && r.legs[1].lastWpt == 2 &&
+                  r.legs[2].firstWpt == 2 && r.legs[2].lastWpt == 3 &&
+                  r.legs[3].firstWpt == 3 && r.legs[3].lastWpt == 4,
+              "the leg into END is split at R and the tail legs are remapped");
+    }
+
+    // 终点不在航点表里（实飞 end=TAPEN(-1)、表里只有 4 个航点）：全部航段一直偏到
+    // 航路末端，没有归航段。
+    {
+        lvnv::RouteSnapshot r = MakeOffsetRoute();
+        const a333::OffsetRouteResult res = ApplyOffset(
+            r, MakeOffsetSpec("BRAVO", "TAPEN", 'R'), kOnOffsetLat, kTestLon);
+        Check(res.status == a333::OffsetRouteStatus::Applied && !res.rejoin &&
+                  res.endIdx == -1,
+              "an END fix outside the table must not skip the offset");
+        Check(res.lastShiftIdx == 3 && res.shifted == 4,
+              "every waypoint is shifted to the route end");
+        for (int i = 1; i <= 3; ++i) {
+            Near(OffsetLegXtkNm(r, i), 2.0, 0.05,
+                 "each shifted waypoint sits 2 NM right of its own leg");
+        }
+    }
+
+    // 左侧偏移镜像。
+    {
+        lvnv::RouteSnapshot r = MakeOffsetRoute();
+        ApplyOffset(r, MakeOffsetSpec("BRAVO", "TAPEN", 'L'), kOnOffsetLeftLat,
+                    kTestLon);
+        Near(OffsetLegXtkNm(r, 1), -2.0, 0.05, "a left offset sits 2 NM left");
+    }
+
+    // 终点留空 = 到航路末端。
+    {
+        lvnv::RouteSnapshot r = MakeOffsetRoute();
+        const a333::OffsetRouteResult res =
+            ApplyOffset(r, MakeOffsetSpec("BRAVO", "", 'R'));
+        Check(res.status == a333::OffsetRouteStatus::Applied && !res.rejoin &&
+                  res.lastShiftIdx == 3,
+              "an empty END means the route end");
+    }
+
+    // 终点航点是当前航段的起点（已经飞过）：偏移范围为空，整段不偏移。
+    {
+        lvnv::RouteSnapshot b = MakeOffsetRoute();
+        const a333::OffsetRouteResult back = ApplyOffset(
+            b, MakeOffsetSpec("CHARL", "ALPHA", 'R'), kOnOffsetLat, kTestLon);
+        Check(back.status == a333::OffsetRouteStatus::Skipped,
+              "an END fix that is already behind the aircraft must not shift anything");
+        Check(OnOriginalRoute(b.wpts[1], 1) && OnOriginalRoute(b.wpts[2], 2),
+              "a skipped offset leaves the route untouched");
+    }
+
+    // 偏移未激活：航路不动。
+    {
+        lvnv::RouteSnapshot r = MakeOffsetRoute();
+        a333::OffsetSpec idle = MakeOffsetSpec("BRAVO", "DELTA", 'R');
+        idle.active = false;
+        const a333::OffsetRouteResult res = ApplyOffset(r, idle);
+        Check(res.status == a333::OffsetRouteStatus::NotApplicable,
+              "an inactive offset is not applicable");
+        Check(OnOriginalRoute(r.wpts[1], 1) && OnOriginalRoute(r.wpts[2], 2),
+              "an inactive offset leaves the route untouched");
+    }
+
+    // RF 弧：右转弧 + 右侧偏移 = 内侧，半径不变、圆心滑动；外侧半径加 d。
+    {
+        lvnv::RouteSnapshot inside = MakeOffsetRoute();
+        inside.legs.push_back(MakeOffsetRfLeg(1, 2));
+        const a333::OffsetRouteResult ri =
+            ApplyOffset(inside, MakeOffsetSpec("BRAVO", "DELTA", 'R'));
+        Check(ri.status == a333::OffsetRouteStatus::Applied,
+              "an RF leg inside the offset range is shifted");
+        Check(std::abs(inside.legs.back().rfRadiusNm - 3.0) < 1e-9,
+              "an inside offset keeps the arc radius");
+        Check(inside.legs.back().rfCenterLat != 30.0 ||
+                  inside.legs.back().rfCenterLon != 100.75,
+              "an inside offset slides the arc centre");
+
+        lvnv::RouteSnapshot outside = MakeOffsetRoute();
+        outside.legs.push_back(MakeOffsetRfLeg(1, 2));
+        ApplyOffset(outside, MakeOffsetSpec("BRAVO", "DELTA", 'L'));
+        Check(std::abs(outside.legs.back().rfRadiusNm - 5.0) < 1e-9,
+              "an outside offset widens the arc to R + d");
+        Check(outside.legs.back().rfCenterLat == 30.0 &&
+                  outside.legs.back().rfCenterLon == 100.75,
+              "an outside offset keeps the arc centre");
+    }
+
+    // RF 弧在偏移范围之外不动：归航段终点在 END 的弧不动，终点不在表里时一直
+    // 偏到航路末端。
+    {
+        lvnv::RouteSnapshot rejoin = MakeOffsetRoute();
+        rejoin.legs.push_back(MakeOffsetRfLeg(2, 3));
+        ApplyOffset(rejoin, MakeOffsetSpec("BRAVO", "CHARL", 'L'));
+        Check(std::abs(rejoin.legs.back().rfRadiusNm - 3.0) < 1e-9,
+              "an arc ending at the END fix is not widened");
+
+        lvnv::RouteSnapshot tail = MakeOffsetRoute();
+        tail.legs.push_back(MakeOffsetRfLeg(2, 3));
+        ApplyOffset(tail, MakeOffsetSpec("BRAVO", "TAPEN", 'L'));
+        Check(std::abs(tail.legs.back().rfRadiusNm - 5.0) < 1e-9,
+              "with END outside the table the arc to the route end is shifted");
+    }
+}
+
+// ---- 引擎视角：交给引擎的偏移航段必须被照单全收 ------------------------------
+// 0.6.37 实飞：偏移已提交（route=on），飞机却一直沿原航线飞。原因是引擎对"起点是
+// synthetic / 占位、或者短于 0.5 NM"的航段不按几何飞，而是用 FMS 的 CDI 航向和横差
+// 重建航段线。这里直接拿引擎跑一遍，确认它按偏移航段的几何给航向和横差。
+// ---- OFFSET 起点：没到起点航点之前不偏 ---------------------------------------
+// 0.7.1 实飞（2R / 起点 EKIMU）：偏移一提交就生效，飞机在起点之前就跟着插件的书本
+// 几何偏出去了。现在起点航点不动、偏移在飞机过起点之前完全不生效（继续跟 FMS 的
+// CDI），过了起点才按拦截角切入。
+// 最后一条航段保持平行到 R，R → 终点 才按拦截角归航。
+lvnv::RouteWaypoint MakeRejoinWpt(const char* id, double lat, double lon) {
+    lvnv::RouteWaypoint w;
+    w.id = id;
+    w.lat = lat;
+    w.lon = lon;
+    w.posValid = true;
+    return w;
+}
+
+lvnv::RouteSnapshot MakeRejoinRoute(const std::vector<lvnv::RouteWaypoint>& wpts,
+                                    int activeWpt) {
+    lvnv::RouteSnapshot r;
+    r.valid = true;
+    r.wpts = wpts;
+    for (size_t i = 0; i + 1 < wpts.size(); ++i) {
+        lvnv::RouteLeg leg;
+        leg.firstWpt = static_cast<int>(i);
+        leg.lastWpt = static_cast<int>(i + 1);
+        r.legs.push_back(leg);
+    }
+    r.wptCount = static_cast<int>(r.wpts.size());
+    r.legCount = static_cast<int>(r.legs.size());
+    r.activeWpt = activeWpt;
+    r.activeLeg = activeWpt - 1;
+    r.nextLeg = r.legCount > activeWpt ? activeWpt : -1;
+    return r;
+}
+
+void TestOffsetStart() {
+    const lvnv::RouteWaypoint bravo = MakeRejoinWpt("BRAVO", 30.0, 100.5);
+    const lvnv::RouteWaypoint charl = MakeRejoinWpt("CHARL", 30.0, 101.0);
+    const lvnv::RouteWaypoint delta = MakeRejoinWpt("DELTA", 30.0, 101.5);
+    // spec 里写了起点航点也不起作用：始终从当前位置（PPOS）切入。
+    {
+        a333::OffsetPposState st;
+        lvnv::RouteSnapshot r = MakeRejoinRoute({bravo, charl, delta}, 1);
+        const a333::OffsetRouteResult res =
+            ApplyOffset(r, MakeOffsetSpec("BRAVO", "DELTA", 'R'), 30.0, 100.6, &st);
+        Check(res.status == a333::OffsetRouteStatus::Applied && res.ppos &&
+                  res.pposIntercept && res.effective && res.startIdx == 0,
+              "a START fix in the spec is ignored: the offset begins at PPOS");
+        Check(r.wpts.size() == 5 && r.wpts[0].id == "PPOS" &&
+                  r.wpts[1].id == "OFST" && r.wpts[2].id == "CHARL" &&
+                  r.wpts[3].id == "REJN",
+              "the route starts with S -> T, then the parallel leg");
+        Near(OffsetXtkToOrigLegNm(r.wpts[1], 1, 2), 2.0, 0.05,
+             "T sits 2 NM right of the current leg");
+        Check(lvnv::distanceNm(r.wpts[1].lat, r.wpts[1].lon, charl.lat, charl.lon) >
+                  1.5,
+              "T stays clear of the next turn point");
+        Check(r.activeWpt == 1 && r.activeLeg == 0,
+              "the active waypoint is T, the active leg is the intercept");
+    }
+    // 起点航点不在航点表里也不会把偏移跳过。
+    {
+        lvnv::RouteSnapshot r = MakeRejoinRoute({charl, delta}, 1);
+        a333::OffsetPposState st;
+        const a333::OffsetRouteResult res =
+            ApplyOffset(r, MakeOffsetSpec("EKIMU", "DELTA", 'R'), 30.0, 100.8, &st);
+        Check(res.status == a333::OffsetRouteStatus::Applied && res.ppos,
+              "an unknown START fix no longer skips the offset");
+    }
+}
+
+void TestOffsetEngineHandoff() {
+    lvnv::AircraftState ac;
+    ac.valid = true;
+    ac.onGround = false;
+    ac.apEngaged = true;
+    ac.lnavModeDetected = true;
+    ac.lat = kTestLat;
+    ac.lon = kTestLon;
+    ac.trackTrueDeg = 90.0;
+    ac.magVarDeg = 0.0;
+    ac.gsKts = 250.0;
+    ac.altFt = 15000.0;
+    ac.iasKts = 250.0;
+
+    lvnv::CdiInput noCdi;  // 偏移生效期间 lnav.cpp 不把真 CDI 交给引擎
+    lvnv::Config cfg;
+
+    // 切入段 S->T（右侧 2 NM、45 度）：航段航向应是 90 + 45 = 135 度，而不是原航线的 90 度。
+    {
+        lvnv::RouteSnapshot r = MakeOffsetRoute();
+        r.sourceRoute = true;
+        a333::OffsetPposState st;
+        ApplyOffset(r, MakeOffsetSpec("PPOS", "TAPEN", 'R'), kTestLat, kTestLon, &st);
+        lvnv::Guidance guidance;
+        const auto out = guidance.computeLnav(ac, r, noCdi, cfg);
+        Check(out.active && out.routeBased && out.source == "ROUTE",
+              "the intercept leg must be flown from the route");
+        Near(out.baseCourseMagDeg, 135.0, 1.0,
+             "the engine must take the intercept course from the leg geometry");
+        Near(out.xtkNm, 0.0, 0.05, "the aircraft is on the intercept line S->T");
+    }
+
+    // 已切入：飞机在原航线上，偏移航路在右侧 2 NM。引擎必须看到这 2 NM 横差并向右截获。
+    {
+        lvnv::RouteSnapshot r = MakeOffsetRoute();
+        r.sourceRoute = true;
+        a333::OffsetPposState st;
+        ApplyOffset(r, MakeOffsetSpec("PPOS", "TAPEN", 'R'), 30.0 - 2.0 / 60.0, kTestLon,
+                    &st);
+        lvnv::Guidance guidance;
+        const auto out = guidance.computeLnav(ac, r, noCdi, cfg);
+        Check(out.active && out.routeBased,
+              "the offset route must be flown from the route");
+        Near(std::abs(out.xtkNm), 2.0, 0.1,
+             "the engine must see the aircraft 2 NM off the offset route");
+        Near(out.baseCourseMagDeg, 90.0, 1.0, "the offset line is parallel to the route");
+        Check(out.desiredCourseMagDeg > 92.0, "and command a right intercept");
+    }
+}
+
+// ---- OFFSET 起点 = PPOS：从当前位置按拦截角切入偏移线 --------------------------
+void TestOffsetPpos() {
+    // 飞机在当前航段上（ALPHA 下游约 10 NM），右侧 2 NM、拦截角 45、终点不在表里。
+    {
+        lvnv::RouteSnapshot r = MakeOffsetRoute();
+        a333::OffsetPposState st;
+        const a333::OffsetRouteResult res =
+            ApplyOffset(r, MakeOffsetSpec("PPOS", "TAPEN", 'R'), kTestLat, kTestLon, &st);
+        Check(res.status == a333::OffsetRouteStatus::Applied && res.ppos &&
+                  res.pposIntercept && res.startIdx == 0,
+              "PPOS shifts the leg being flown and inserts the intercept");
+        Check(r.wpts.size() == 5 && r.wptCount == 5 && r.legs.size() == 4 &&
+                  r.legCount == 4,
+              "S and T go in front of the shifted route");
+        Check(r.wpts[0].lat == kTestLat && r.wpts[0].lon == kTestLon &&
+                  r.wpts[0].posValid && !r.wpts[0].synthetic && r.wpts[0].id == "PPOS" &&
+                  r.wpts[1].id == "OFST" && !r.wpts[1].synthetic,
+              "S and T are ordinary fixes: the engine flies the leg geometry only if "
+              "its start is not synthetic");
+        // T 落在当前航段的偏移线上（右侧 2 NM），在飞机前方 2 NM（45 度切入）。
+        Near(OffsetXtkToOrigLegNm(r.wpts[1], 0, 1), 2.0, 0.05,
+             "T must sit on the offset line of the leg being flown");
+        Near(AheadOfAircraftNm(r.wpts[1], kTestLat, kTestLon), 2.0, 0.05,
+             "T is 2 NM ahead of the aircraft");
+        Near(res.interceptDeg, 45.0, 0.5, "the intercept flies at the INTC PT ANGLE");
+        Check(r.legs[0].firstWpt == 0 && r.legs[0].lastWpt == 1 &&
+                  r.legs[1].firstWpt == 1 && r.legs[1].lastWpt == 2 &&
+                  r.legs[2].firstWpt == 2 && r.legs[2].lastWpt == 3 &&
+                  r.legs[3].firstWpt == 3 && r.legs[3].lastWpt == 4,
+              "the intercept leg is prepended and every leg index is remapped");
+        Check(r.activeWpt == 1 && r.activeLeg == 0 && r.nextLeg == 1,
+              "T is the active waypoint, S->T the active leg");
+        for (int i = 2; i <= 4; ++i) {
+            Near(OffsetLegXtkNm(r, i - 1), 2.0, 0.05,
+                 "every route waypoint is on its own offset line");
+        }
+
+        // 第二帧：飞机沿切入线飞了 1 NM，S 和 T 都不动（否则引擎无法提前压坡度，
+        // 而且航段会短于 0.5 NM 被引擎丢掉）。
+        double lat2 = 0.0;
+        double lon2 = 0.0;
+        lvnv::destinationPoint(kTestLat, kTestLon,
+                               lvnv::bearingTrue(r.wpts[0].lat, r.wpts[0].lon,
+                                                 r.wpts[1].lat, r.wpts[1].lon),
+                               1.0, lat2, lon2);
+        const double tLat = r.wpts[1].lat;
+        const double tLon = r.wpts[1].lon;
+        lvnv::RouteSnapshot r2 = MakeOffsetRoute();
+        const a333::OffsetRouteResult res2 =
+            ApplyOffset(r2, MakeOffsetSpec("PPOS", "TAPEN", 'R'), lat2, lon2, &st);
+        Check(res2.pposIntercept && r2.wpts[1].lat == tLat && r2.wpts[1].lon == tLon &&
+                  r2.wpts[0].lat == kTestLat && r2.wpts[0].lon == kTestLon,
+              "the intercept leg S->T is latched while the aircraft flies along it");
+
+        // 过了 T（落在偏移线上）：不再插切入段，航点表回到纯偏移航路。
+        double lat3 = 0.0;
+        double lon3 = 0.0;
+        lvnv::destinationPoint(tLat, tLon,
+                               lvnv::bearingTrue(r.wpts[0].lat, r.wpts[0].lon,
+                                                 r.wpts[2].lat, r.wpts[2].lon),
+                               1.0, lat3, lon3);
+        lvnv::RouteSnapshot after = MakeOffsetRoute();
+        const a333::OffsetRouteResult res3 =
+            ApplyOffset(after, MakeOffsetSpec("PPOS", "TAPEN", 'R'), lat3, lon3, &st);
+        Check(res3.status == a333::OffsetRouteStatus::Applied && res3.ppos &&
+                  !res3.pposIntercept,
+              "past T the route is the plain offset route");
+        Check(after.wpts.size() == 4 && after.legs.size() == 3 &&
+                  after.activeWpt == 1 && after.activeLeg == 0 && after.nextLeg == 1,
+              "past T no waypoint is inserted");
+        for (int i = 1; i <= 3; ++i) {
+            Near(OffsetLegXtkNm(after, i), 2.0, 0.05,
+                 "the offset route stays parallel past T");
+        }
+        Near(OffsetXtkToOrigLegNm(after.wpts[0], 0, 1), 2.0, 0.05,
+             "the leg start is shifted too: the offset covers the leg being flown");
+    }
+
+    // 飞机已经在偏移线外侧（右侧 3 NM，偏移 2 NM 右）：反向 45 度切回来。
+    {
+        lvnv::RouteSnapshot r = MakeOffsetRoute();
+        a333::OffsetPposState st;
+        const a333::OffsetRouteResult res =
+            ApplyOffset(r, MakeOffsetSpec("PPOS", "TAPEN", 'R'), 30.0 - 3.0 / 60.0,
+                        kTestLon, &st);
+        Check(res.pposIntercept, "an aircraft outside the offset line still intercepts");
+        Near(OffsetXtkToOrigLegNm(r.wpts[1], 0, 1), 2.0, 0.05,
+             "T is on the offset line");
+        Near(AheadOfAircraftNm(r.wpts[1], 30.0 - 3.0 / 60.0, kTestLon), 1.0, 0.05,
+             "1 NM of lateral error needs 1 NM ahead at 45 degrees");
+        const double course =
+            lvnv::bearingTrue(r.wpts[0].lat, r.wpts[0].lon, r.wpts[1].lat, r.wpts[1].lon);
+        const double legCourse = lvnv::bearingTrue(30.0, 100.0, 30.0, 100.5);
+        Check(std::abs(lvnv::normalize180(course - legCourse) + 45.0) < 0.5,
+              "the intercept turns back towards the offset line");
+    }
+
+    // 切入阶段 FMS 换段：T 按新航段重算；已切入后换段不再插切入段。
+    {
+        lvnv::RouteSnapshot r = MakeOffsetRoute();
+        a333::OffsetPposState st;
+        ApplyOffset(r, MakeOffsetSpec("PPOS", "TAPEN", 'R'), kTestLat, kTestLon, &st);
+        const double tLat = r.wpts[1].lat;
+        const double tLon = r.wpts[1].lon;
+        lvnv::RouteSnapshot next = MakeOffsetRoute();
+        next.wpts[1].id = "ECHO";
+        next.wpts[1].lat = 30.3;   // 活动航点挪到北面：当前航段换成一条左转航段
+        const a333::OffsetRouteResult res =
+            ApplyOffset(next, MakeOffsetSpec("PPOS", "TAPEN", 'R'), kTestLat, kTestLon,
+                        &st);
+        Check(res.pposIntercept && (next.wpts[1].lat != tLat || next.wpts[1].lon != tLon),
+              "a leg change during the intercept recomputes T");
+
+        a333::OffsetPposState est;
+        lvnv::RouteSnapshot onLine = MakeOffsetRoute();
+        const a333::OffsetRouteResult first =
+            ApplyOffset(onLine, MakeOffsetSpec("PPOS", "TAPEN", 'R'), 30.0 - 2.0 / 60.0,
+                        kTestLon, &est);
+        Check(first.ppos && !first.pposIntercept,
+              "an aircraft already on the offset line needs no intercept");
+        lvnv::RouteSnapshot later = MakeOffsetRoute();
+        later.wpts[1].id = "ECHO";
+        const a333::OffsetRouteResult second =
+            ApplyOffset(later, MakeOffsetSpec("PPOS", "TAPEN", 'R'), 30.0 - 2.0 / 60.0,
+                        kTestLon, &est);
+        Check(second.ppos && !second.pposIntercept,
+              "once established a leg change must not re-insert an intercept");
+    }
+
+    // 重新提交（改距离）：状态清零，按新的偏移重新切入。
+    {
+        lvnv::RouteSnapshot r = MakeOffsetRoute();
+        a333::OffsetPposState st;
+        ApplyOffset(r, MakeOffsetSpec("PPOS", "TAPEN", 'R'), 30.0 - 2.0 / 60.0, kTestLon,
+                    &st);
+        a333::OffsetSpec wider = MakeOffsetSpec("PPOS", "TAPEN", 'R');
+        wider.distNm = 6.0;
+        lvnv::RouteSnapshot r2 = MakeOffsetRoute();
+        const a333::OffsetRouteResult res =
+            ApplyOffset(r2, wider, 30.0 - 2.0 / 60.0, kTestLon, &st);
+        Check(res.pposIntercept && std::abs(res.interceptDeg - 45.0) < 0.5,
+              "a new commit starts a new intercept from the present position");
+        Near(OffsetXtkToOrigLegNm(r2.wpts[1], 0, 1), 6.0, 0.05,
+             "T is on the new offset line");
+    }
+
+    // 离活动航点很近：T 被压在转弯点之前（切入角变陡），再近就不插 T。
+    {
+        lvnv::RouteSnapshot r = MakeOffsetRoute();
+        a333::OffsetPposState st;
+        // BRAVO（lon 100.5）上游 3 NM：可用距离 = 3 - 1.5 = 1.5 NM。
+        const a333::OffsetRouteResult res =
+            ApplyOffset(r, MakeOffsetSpec("PPOS", "TAPEN", 'R'), kTestLat, 100.5 - 3.0 / 51.96,
+                        &st);
+        Check(res.pposIntercept && std::abs(res.interceptDeg - 53.1) < 1.0,
+              "a short leg forces a steeper intercept");
+
+        lvnv::RouteSnapshot close = MakeOffsetRoute();
+        a333::OffsetPposState st2;
+        const a333::OffsetRouteResult res2 =
+            ApplyOffset(close, MakeOffsetSpec("PPOS", "TAPEN", 'R'), kTestLat,
+                        100.5 - 1.0 / 51.96, &st2);
+        Check(res2.ppos && !res2.pposIntercept,
+              "with the corner less than 2 NM away no intercept is inserted");
+    }
+
+    // 当前航段是 RF 弧：不插切入段，弧本身按同心圆平移。
+    {
+        lvnv::RouteSnapshot r = MakeOffsetRoute();
+        r.legs[0] = MakeOffsetRfLeg(0, 1);
+        a333::OffsetPposState st;
+        const a333::OffsetRouteResult res =
+            ApplyOffset(r, MakeOffsetSpec("PPOS", "TAPEN", 'L'), kTestLat, kTestLon, &st);
+        Check(res.ppos && !res.pposIntercept && r.wpts.size() == 4,
+              "an RF leg being flown gets no intercept waypoint");
+        Check(std::abs(r.legs[0].rfRadiusNm - 5.0) < 1e-9,
+              "the RF arc being flown is offset concentrically");
+    }
+
+    // 起点留空 = PPOS；终点在表里时末段仍保持平行到归航点 R，再按拦截角归航。
+    {
+        lvnv::RouteSnapshot r = MakeOffsetRoute();
+        a333::OffsetPposState st;
+        const a333::OffsetRouteResult res =
+            ApplyOffset(r, MakeOffsetSpec("", "CHARL", 'R'), kTestLat, kTestLon, &st);
+        Check(res.ppos && res.pposIntercept && res.rejoin && res.endIdx == 2 &&
+                  res.rejoinPoint,
+              "an empty START is PPOS");
+        Check(r.wpts.size() == 6 && r.wpts[3].id == "REJN" &&
+                  r.wpts[4].id == "CHARL" && r.wpts[5].id == "DELTA",
+              "END and the tail stay on the original route, R sits in front of END");
+        Check(OnOriginalRoute(r.wpts[4], 2) && OnOriginalRoute(r.wpts[5], 3),
+              "END and the tail are not shifted");
+    }
+}
+
+// ---- OFFSET 归航：过了终点前一航点之后才归航 ----------------------------------
+// 0.7.0 实飞（2R / 终点 NIVIK）：归航点顶替了终点前一航点的角点，HC212 就开始右转
+// 11°，2 NM 偏置一路涨到 3.1 NM。现在角点保持平行偏移，归航点 R 插在终点航点之前，
+// 最后一条航段保持平行到 R，R → 终点 才按拦截角归航。
+void TestOffsetRejoin() {
+    // 最后一条航段 BRAVO -> CHARL 在 BRAVO 右转约 25°（实飞 HC213 -> NIVIK）。
+    const lvnv::RouteWaypoint alpha = MakeRejoinWpt("ALPHA", 30.0, 100.0);
+    const lvnv::RouteWaypoint bravo = MakeRejoinWpt("BRAVO", 30.0, 100.5);
+    const lvnv::RouteWaypoint charl = MakeRejoinWpt("CHARL", 30.2, 101.0);
+    const lvnv::RouteWaypoint delta = MakeRejoinWpt("DELTA", 30.2, 101.5);
+    const double lastCourse =
+        lvnv::bearingTrue(bravo.lat, bravo.lon, charl.lat, charl.lon);
+
+    // 飞机正在飞 ALPHA -> BRAVO（已在偏移线上）：角点必须留在平行偏移线上，R 只是
+    // BRAVO 后面的下一个航点。
+    {
+        lvnv::RouteSnapshot r = MakeRejoinRoute({alpha, bravo, charl, delta}, 1);
+        a333::OffsetPposState st;
+        const a333::OffsetRouteResult res =
+            ApplyOffset(r, MakeOffsetSpec("PPOS", "CHARL", 'R'), 30.0 - 2.0 / 60.0,
+                        100.2, &st);
+        Check(res.status == a333::OffsetRouteStatus::Applied && res.rejoin &&
+                  res.rejoinPoint && !res.pposIntercept,
+              "the rejoin point is inserted in front of END");
+        Check(r.wpts.size() == 5 && r.wpts[1].id == "BRAVO" && r.wpts[2].id == "REJN" &&
+                  r.wpts[3].id == "CHARL" && r.wpts[4].id == "DELTA",
+              "the waypoint before END keeps its place, R sits in front of END");
+        Near(lvnv::crossTrackNm(r.wpts[1].lat, r.wpts[1].lon, alpha.lat, alpha.lon,
+                                bravo.lat, bravo.lon),
+             2.0, 0.05, "the corner stays 2 NM right of the leg being flown");
+        Near(lvnv::crossTrackNm(r.wpts[1].lat, r.wpts[1].lon, bravo.lat, bravo.lon,
+                                charl.lat, charl.lon),
+             2.0, 0.05, "and 2 NM right of the last leg: it is the parallel corner");
+        Near(lvnv::crossTrackNm(r.wpts[2].lat, r.wpts[2].lon, bravo.lat, bravo.lon,
+                                charl.lat, charl.lon),
+             2.0, 0.05, "R sits on the offset line of the last leg");
+        Near(lvnv::distanceNm(r.wpts[2].lat, r.wpts[2].lon, charl.lat, charl.lon),
+             2.83, 0.05, "R is d/tan(angle) before END at 2 NM lateral");
+        Near(res.rejoinDeg, 45.0, 1.0, "the rejoin leg flies at the INTC PT ANGLE");
+        Check(r.activeWpt == 1 && r.activeLeg == 0 && r.nextLeg == 1,
+              "the corner is still the active waypoint, R is the next one");
+        Check(r.legs[1].firstWpt == 1 && r.legs[1].lastWpt == 2 &&
+                  r.legs[2].firstWpt == 2 && r.legs[2].lastWpt == 3,
+              "the leg into END is split at R");
+    }
+
+    // 飞机已经过了 BRAVO 的角点、正在飞最后一条航段（活动航点是终点 CHARL）。
+    {
+        a333::OffsetPposState st;
+        lvnv::RouteSnapshot probe = MakeRejoinRoute({bravo, charl, delta}, 1);
+        ApplyOffset(probe, MakeOffsetSpec("PPOS", "CHARL", 'R'), 30.0 - 2.0 / 60.0,
+                    100.6, &st);
+        Check(probe.wpts.size() == 4 && probe.wpts[1].id == "REJN",
+              "the route is BRAVO -> R -> CHARL -> DELTA");
+        const double rLat = probe.wpts[1].lat;
+        const double rLon = probe.wpts[1].lon;
+        double beforeLat = 0.0;
+        double beforeLon = 0.0;
+        double pastLat = 0.0;
+        double pastLon = 0.0;
+        lvnv::destinationPoint(rLat, rLon, lastCourse + 180.0, 4.0, beforeLat,
+                               beforeLon);
+        lvnv::destinationPoint(rLat, rLon, lastCourse, 1.0, pastLat, pastLon);
+
+        // 没到 R：活动航点是 R，引擎继续平行飞最后一条航段。
+        lvnv::RouteSnapshot before = MakeRejoinRoute({bravo, charl, delta}, 1);
+        const a333::OffsetRouteResult rb = ApplyOffset(
+            before, MakeOffsetSpec("PPOS", "CHARL", 'R'), beforeLat, beforeLon, &st);
+        Check(rb.rejoinPoint && !st.rejoinPassed,
+              "before R the rejoin has not started");
+        Check(before.activeWpt == 1 && before.wpts[1].id == "REJN" &&
+                  before.activeLeg == 0 && before.nextLeg == 1,
+              "before R the active waypoint is R, the active leg is the parallel leg");
+        Near(lvnv::crossTrackNm(before.wpts[1].lat, before.wpts[1].lon, bravo.lat,
+                                bravo.lon, charl.lat, charl.lon),
+             2.0, 0.05, "the parallel leg to R keeps the 2 NM offset");
+
+        // 过了 R 但弯还没改出：仍然是 R（引擎自己在飞 R 处的弯）。
+        lvnv::RouteSnapshot busy = MakeRejoinRoute({bravo, charl, delta}, 1);
+        a333::ApplyOffsetGeometry(busy, MakeOffsetSpec("PPOS", "CHARL", 'R'), pastLat,
+                                  pastLon, st, true);
+        Check(!st.rejoinPassed && busy.activeWpt == 1 && busy.wpts[1].id == "REJN",
+              "past R but still in the turn: the parallel leg stays active");
+
+        // 弯已改出：活动航段换成 R -> 终点。
+        lvnv::RouteSnapshot after = MakeRejoinRoute({bravo, charl, delta}, 1);
+        ApplyOffset(after, MakeOffsetSpec("PPOS", "CHARL", 'R'), pastLat, pastLon,
+                    &st);
+        Check(st.rejoinPassed && after.activeWpt == 2 &&
+                  after.wpts[2].id == "CHARL" && after.activeLeg == 1 &&
+                  after.nextLeg == 2,
+              "past R the active leg becomes R -> END");
+
+        // 重新提交（改距离）：状态清零，按新偏移重新来。
+        a333::OffsetSpec wider = MakeOffsetSpec("PPOS", "CHARL", 'R');
+        wider.distNm = 3.0;
+        lvnv::RouteSnapshot again = MakeRejoinRoute({bravo, charl, delta}, 1);
+        ApplyOffset(again, wider, beforeLat, beforeLon, &st);
+        Check(!st.rejoinPassed && again.wpts[1].id == "REJN" &&
+                  again.activeWpt == 1,
+              "a new commit restarts the rejoin from the parallel leg");
+    }
+
+    // 最后一条航段太短（放不下平行段 + 归航段）：不插 R，角点直接飞终点。
+    {
+        const lvnv::RouteWaypoint nearCharl =
+            MakeRejoinWpt("CHARL", 30.0, 100.5 + 2.4 / 51.96);
+        const lvnv::RouteWaypoint nearDelta =
+            MakeRejoinWpt("DELTA", 30.0, 100.5 + 12.0 / 51.96);
+        lvnv::RouteSnapshot r = MakeRejoinRoute({bravo, nearCharl, nearDelta}, 1);
+        a333::OffsetPposState st;
+        const a333::OffsetRouteResult res =
+            ApplyOffset(r, MakeOffsetSpec("PPOS", "CHARL", 'R'), 30.0 - 2.0 / 60.0,
+                        100.52, &st);
+        Check(res.rejoin && !res.rejoinPoint && r.wpts.size() == 3,
+              "a last leg shorter than the rejoin does not get a rejoin point");
+        Near(lvnv::crossTrackNm(r.wpts[0].lat, r.wpts[0].lon, bravo.lat, bravo.lon,
+                                nearCharl.lat, nearCharl.lon),
+             2.0, 0.05, "the corner still flies the parallel offset");
+    }
+
+    // 进入终点航点的航段是 RF 弧：不插 R（弧按同心圆平移，不能拆开）。
+    {
+        lvnv::RouteSnapshot r = MakeRejoinRoute({bravo, charl, delta}, 1);
+        r.legs[0] = MakeOffsetRfLeg(0, 1);
+        a333::OffsetPposState st;
+        const a333::OffsetRouteResult res =
+            ApplyOffset(r, MakeOffsetSpec("PPOS", "CHARL", 'R'), 30.0 - 2.0 / 60.0,
+                        100.6, &st);
+        Check(res.rejoin && !res.rejoinPoint && r.wpts.size() == 3,
+              "an RF leg into END gets no rejoin point");
+    }
+}
+
+void TestFplnVerticalFields() {
+    auto w = ParseWaypoint("LS803\xE2\x86\x90  0001  200/ 143");
+    Check(w.ident == "LS803" && w.altValid && w.altFt == 14300,
+          "three-digit predicted altitude 143 means 14300 ft");
+    Check(w.speedValid && w.estSpeedKt == 200 && !w.altIsConstraint,
+          "ordinary integer speed is knots and prediction has no star");
+
+    w = ParseWaypoint("LS610\xE2\x86\x92  0614  220/*192");
+    Check(w.altValid && w.altFt == 19200 && w.altIsConstraint,
+          "starred 192 is a 19200 ft constraint");
+    Check(w.speedValid && w.estSpeedKt == 220, "constraint row keeps knot estimate");
+
+    w = ParseWaypoint("DM435   0620  .74/*FL320");
+    Check(w.altValid && w.altFt == 32000 && w.altIsConstraint,
+          "explicit flight level is multiplied by 100");
+    Check(!w.speedValid && w.estSpeedKt == 0, "Mach .74 is not 74 knots");
+
+    w = ParseWaypoint("ZULS    ----  ---/ 11714");
+    Check(w.altValid && w.altFt == 11714, "five-digit altitude remains literal");
+    Check(!w.speedValid, "--- speed remains invalid");
+
+    w = ParseWaypoint("PD311   0726  250/ 5910");
+    Check(w.altValid && w.altFt == 5910 && w.estSpeedKt == 250,
+          "four-digit altitude and ordinary speed parse literally");
+
+    w = ParseWaypoint("DEP     0000  250/ 500");
+    Check(w.altValid && w.altFt == 500, "known low-altitude example 500 is 500 ft");
+
+    w = ParseWaypoint("LS803   ----    \"/   \"");
+    Check(!w.altValid && !w.speedValid, "blank vertical fields stay invalid");
+}
+
+void TestVerticalProfilePseudoWaypoints() {
+    // Live CDU format from the ZULS flight: (T/C) has UTC and SPD/ALT just like
+    // a real fix.  It must disappear without removing DM/UGOVA or the legs.
+    auto climb = a333::ParseFpln({
+        " FROM  TEST",
+        "DM      0233  .73/ FL295",
+        " W9     TRK092  17",
+        "(T/C)   0235  .73/ FL341",
+        " W9     TRK092   6",
+        "UGOVA   0236  .73/ FL341",
+        " W9     TRK120  18",
+        "DUMIX   0237  .73/ FL341",
+    });
+    int climbWpts = 0;
+    for (const auto& item : climb.items) {
+        if (item.leg) continue;
+        ++climbWpts;
+        Check(item.ident != "(T/C)" && item.ident != "(T/D)",
+              "vertical profile annotation must not enter waypoint items");
+    }
+    Check(climbWpts == 3, "T/C filtering preserves the three real fixes");
+    Check(a333::SelectActiveByLegCourse(climb, 92.0, 6.0) &&
+              climb.activeIdent == "UGOVA" && climb.nextIdent == "DUMIX",
+          "active/next selection skips T/C and keeps the surrounding route");
+
+    auto descent = a333::ParseFpln({
+        " FROM  TEST",
+        "ALPHA   0600  .74/ FL320",
+        " W9     TRK180  12",
+        "(T/D)   0610  .74/ FL320",
+        " W9     TRK180   8",
+        "BRAVO   0620  250/ 10000",
+        " W9     TRK240  20",
+        "CHARL   0630  250/ 5000",
+    });
+    int descentWpts = 0;
+    for (const auto& item : descent.items) {
+        if (!item.leg) ++descentWpts;
+        Check(item.leg || item.ident != "(T/D)",
+              "T/D must not enter waypoint items");
+    }
+    Check(descentWpts == 3, "T/D filtering preserves the three real fixes");
+    Check(a333::SelectActiveByLegCourse(descent, 180.0, 8.0) &&
+              descent.activeIdent == "BRAVO" && descent.nextIdent == "CHARL",
+          "active/next selection skips T/D and keeps the surrounding route");
+}
+
+lvnv::AircraftState DescentState() {
+    lvnv::AircraftState s;
+    s.valid = true;
+    s.onGround = false;
+    s.apEngaged = true;
+    s.vnavMode = true;
+    s.vnavSpeedMode = false;
+    s.lat = 30.0;
+    s.lon = 100.0;
+    s.trackTrueDeg = 0.0;
+    s.gsKts = 300.0;
+    s.altFt = 25000.0;
+    s.vsFpm = -1500.0;
+    s.iasKts = 280.0;
+    s.selectedAltFt = 30000.0;
+    s.pitchDeg = 2.0;
+    s.pitchDegValid = true;
+    s.alphaDeg = 4.0;
+    s.alphaDegValid = true;
+    return s;
+}
+
+lvnv::RouteWaypoint Point(double lat, const char* id) {
+    lvnv::RouteWaypoint w;
+    w.lat = lat;
+    w.lon = 100.0;
+    w.posValid = true;
+    w.id = id;
+    return w;
+}
+
+lvnv::RouteSnapshot DescentRoute() {
+    lvnv::RouteSnapshot r;
+    r.valid = true;
+    r.sourceRoute = true;
+    r.activeWpt = 1;
+    r.activeLeg = 0;
+    r.nextLeg = 1;
+    r.wpts = {Point(29.5, "PREV"), Point(30.5, "ACTIVE"), Point(31.0, "END")};
+    r.wpts[2].altValid = true;
+    r.wpts[2].altFt = 5000;
+    lvnv::RouteLeg a, b;
+    a.firstWpt = 0; a.lastWpt = 1;
+    b.firstWpt = 1; b.lastWpt = 2;
+    r.legs = {a, b};
+    r.wptCount = 3;
+    r.legCount = 2;
+    r.activeId = "ACTIVE";
+    return r;
+}
+
+void TestModeGates() {
+    Check(a333::AnyAutopilotEngaged(1, 1, 0, 0), "AP1 with servos engages guidance");
+    Check(a333::AnyAutopilotEngaged(0, 0, 1, 1), "AP2 alone engages guidance");
+    Check(a333::AnyAutopilotEngaged(1, 1, 1, 1), "dual AP engagement is accepted");
+    Check(a333::AnyAutopilotEngaged(1, 0, 1, 1), "valid AP2 does not depend on AP1 servos");
+    Check(!a333::AnyAutopilotEngaged(0, 0, 0, 0), "no AP means no guidance");
+    Check(!a333::AnyAutopilotEngaged(1, 0, 0, 0), "AP1 without servos stays released");
+    Check(!a333::AnyAutopilotEngaged(0, 0, 1, 0), "AP2 without servos stays released");
+    Check(!a333::AnyAutopilotEngaged(0, 0, 0, 1), "servos2 without AP2 stays released");
+    Check(a333::Autopilot2OnlyEngaged(0, 0, 1, 1), "AP2-only selects the copilot FD seed");
+    Check(!a333::Autopilot2OnlyEngaged(1, 1, 1, 1), "dual AP keeps the pilot FD seed");
+
+    Check(!a333::kCustomVnavEnabled,
+          "production must leave vertical guidance and A/THR to the native aircraft");
+    Check(a333::VnavModeFromFms(20, 0, 0), "altitude mode 20 detects VNAV");
+    Check(a333::VnavModeFromFms(9, 0, 0), "altitude mode 9 detects VNAV");
+    Check(a333::VnavModeFromFms(0, 2, 0), "VNAV status 2 detects VNAV");
+    Check(a333::VnavModeFromFms(0, 0, 1), "FMS VNAV detects VNAV");
+    Check(!a333::VnavModeFromFms(0, 0, 0), "no VNAV flags means no mode");
+    Check(a333::VnavSpeedModeFromFms(1, 0), "speed status 1 is VNAV SPD");
+    Check(a333::VnavSpeedModeFromFms(2, 682), "established climb is speed mode");
+    Check(!a333::VnavSpeedModeFromFms(2, -682), "descent is not speed mode");
+}
+
+void TestClimbAndBeforeTodPassThrough() {
+    a333::VnavCore core;
+    auto s = DescentState();
+    const auto r = DescentRoute();
+    s.vsFpm = 1000.0;
+    s.vnavSpeedMode = a333::VnavSpeedModeFromFms(2, s.vsFpm);
+    const auto& climb = core.update(s, r, 0.05, 2.0, true);
+    Check(climb.passThrough && !climb.takeover && !core.pitchCommandValid(),
+          "established climb must pass through without pitch authority");
+
+    a333::VnavCore todCore;
+    s = DescentState();
+    s.vsFpm = 0.0;
+    auto far = DescentRoute();
+    far.wpts[2].lat = 32.0;  // path here is far above the aircraft: before TOD
+    const auto& tod = todCore.update(s, far, 0.05, 2.0, true);
+    Check(tod.passThrough && !tod.takeover && !todCore.pitchCommandValid(),
+          "level flight before TOD must not start a descent");
+    Check(tod.source == "ROUTE HOLD", "level flight before TOD reports ROUTE HOLD");
+
+    // Live 12-13: the native A333 had already established a descent, but the
+    // continuous-profile branch kept returning ROUTE HOLD because its path was
+    // still above the aircraft.  The same route and core must leave the hold as
+    // soon as a real descent exists; merely changing the displayed source is
+    // not enough, absolute-pitch takeover must engage.
+    s.vsFpm = -1500.0;
+    const auto& established = todCore.update(s, far, 0.05, 2.0, true);
+    Check(established.active && established.pathBased && established.takeover &&
+              !established.passThrough && todCore.pitchCommandValid(),
+          "established descent must escape the pre-TOD hold and take over pitch");
+    Check(established.source != "ROUTE HOLD" && established.requiredVsFpm < 0.0,
+          "established descent keeps a descending path command, not ROUTE HOLD");
+    Check(established.requiredVsFpm > s.vsFpm,
+          "aircraft below the extrapolated path recovers with a shallower descent");
+}
+
+void TestEstablishedDescentTakeoverAndSlew() {
+    a333::VnavCore core;
+    const auto s = DescentState();
+    const auto r = DescentRoute();
+    const auto& out = core.update(s, r, 0.05, 2.0, true);
+    Check(out.active && out.pathBased && out.takeover && !out.passThrough,
+          "valid established descent engages absolute-pitch takeover");
+    Check(core.pitchCommandValid(), "takeover produces an absolute pitch command");
+    Check(out.requiredVsFpm < 0.0 && out.pitchTargetDeg < 2.0,
+          "descent path generates a descending VS/pitch target");
+    Near(core.pitchOutDeg(), 1.85, 0.02,
+         "first pitch output is seeded and rate-limited to 3 deg/s");
+    Check(core.pitchOutDeg() <= 2.0 && core.pitchOutDeg() >= 1.8,
+          "first takeover frame cannot step the FD pitch");
+
+    core.release();
+    Check(!core.pitchCommandValid(), "release immediately removes pitch authority");
+}
+
+void TestSelectedAltitudeLevelOff() {
+    a333::VnavCore core;
+    auto s = DescentState();
+    auto r = DescentRoute();
+    core.update(s, r, 0.05, 2.0, true);
+    Check(core.pitchCommandValid(), "precondition: descent takeover engaged");
+
+    // At 20050 ft with 20000 selected, the route would descend below the FCU.
+    // Keep the established takeover for the smooth level-off, commanding 0 fpm.
+    r.wpts[1].lat = 30.0 + 10.0 / 60.0;
+    r.wpts[2].lat = 30.0 + 40.0 / 60.0;
+    s.altFt = 20050.0;
+    s.vsFpm = -50.0;
+    s.selectedAltFt = 20000.0;
+    auto out = core.update(s, r, 0.05, 2.0, true);
+    Check(out.takeover && out.targetAltFt == 20000.0 && out.requiredVsFpm == 0.0,
+          "FCU selected altitude clamps descent and commands level-off");
+
+    core.update(s, r, 0.5, 2.0, true);
+    out = core.update(s, r, 0.5, 2.0, true);
+    Check(!out.takeover && out.passThrough && !core.pitchCommandValid(),
+          "sustained FCU level-off releases takeover back to the model");
+}
+
+void TestInvalidProfilesAndReset() {
+    a333::VnavCore noAltCore;
+    auto s = DescentState();
+    auto r = DescentRoute();
+    r.wpts[2].altValid = false;
+    const auto& noAlt = noAltCore.update(s, r, 0.05, 2.0, true);
+    Check(noAlt.passThrough && !noAlt.takeover && !noAltCore.pitchCommandValid(),
+          "route without a usable altitude target cannot take over");
+
+    a333::VnavCore badCore;
+    r = DescentRoute();
+    r.wpts[1].lat = 30.1;
+    r.wpts[2].lat = 30.2;
+    r.wpts[2].altFt = 500;  // >1000 ft/NM from 25000 ft: implausible path
+    const auto& bad = badCore.update(s, r, 0.05, 2.0, true);
+    Check(bad.passThrough && !bad.takeover && !badCore.pitchCommandValid(),
+          "absurd low-altitude short-distance path cannot take over");
+
+    a333::VnavCore resetCore;
+    r = DescentRoute();
+    resetCore.update(s, r, 0.05, 2.0, true);
+    Check(resetCore.pitchCommandValid(), "precondition: reset test had takeover");
+    resetCore.reset();
+    Check(!resetCore.pitchCommandValid() && resetCore.pitchOutDeg() == 0.0,
+          "reset clears old absolute-pitch takeover state");
+    const auto& off = resetCore.update(s, r, 0.05, 2.0, false, "AP off");
+    Check(off.passThrough && !off.takeover && !resetCore.pitchCommandValid(),
+          "external gate loss releases immediately and stays pass-through");
+}
+
+void TestCdiLegGate() {
+    using a333::CdiMatchesRouteLeg;
+    using a333::StraightHomingBankDeg;
+    using a333::StraightLegXtkRightNm;
+
+    // Healthy leg: TO, course on the route leg.
+    Check(CdiMatchesRouteLeg(true, 1, 338.1, 338.0, 10.0),
+          "CDI on the route leg is trusted");
+    Check(CdiMatchesRouteLeg(true, 1, 359.0, 1.0, 10.0),
+          "course comparison wraps at 360");
+    Check(!CdiMatchesRouteLeg(true, 2, 338.1, 338.1, 10.0),
+          "FROM state is never trusted");
+    Check(!CdiMatchesRouteLeg(true, 1, 248.8, 338.1, 10.0),
+          "flipped-back course is not trusted");
+    Check(!CdiMatchesRouteLeg(false, 1, 338.1, 338.1, 10.0),
+          "invalid CDI is not trusted");
+
+    // Live 2026-12-16 0.6.28, t=591.1: FMS flipped the course 338.1 -> 248.8
+    // (ft=2), CDI xtk -12.365 NM against a route xtk of 2.648 NM.
+    const double cdiXtkNm = -12.365;
+    const double routeXtkNm = -2.648;   // l.xtkNm, right-of-course convention
+    const bool cdiOnLeg =
+        CdiMatchesRouteLeg(true, 2, 248.8, 338.1, 10.0);
+    Check(!cdiOnLeg, "live frame: the stale CDI is rejected");
+    Check(StraightLegXtkRightNm(false, cdiOnLeg, cdiXtkNm, routeXtkNm) ==
+              routeXtkNm,
+          "stale CDI cross-track must not reach the homing law");
+    const double bank = StraightHomingBankDeg(3.4, 330.0,
+                                              StraightLegXtkRightNm(
+                                                  false, cdiOnLeg, cdiXtkNm,
+                                                  routeXtkNm),
+                                              9.40, 1.4, 1.5, 25.0);
+    Check(bank > 20.0, "route cross-track commands a real intercept");
+    // Fallback proof: with the gate disabled the same frame reproduces the
+    // logged 4.8 deg command, i.e. the aircraft pinned 30 deg off the route.
+    const double staleBank = StraightHomingBankDeg(
+        3.4, 330.0, StraightLegXtkRightNm(false, true, cdiXtkNm, routeXtkNm),
+        9.40, 1.4, 1.5, 25.0);
+    Near(staleBank, 4.8, 0.2, "gate disabled reproduces the logged 4.8 deg");
+
+    // Unchanged behaviour while the CDI is healthy / the route is held.
+    Check(StraightLegXtkRightNm(false, true, -0.19, 0.5) == 0.19,
+          "healthy CDI cross-track still drives the law");
+    Check(StraightLegXtkRightNm(true, true, -0.19, 0.5) == 0.5,
+          "route hold keeps the route cross-track");
+}
+
+// ---- 过点判定（插件自己的航点判定，UpdateTrack / InitTrack 共用） --------------
+void TestTrackLegPassed() {
+    using a333::TrackLegPassed;
+    Check(TrackLegPassed(10.0, 9.95),
+          "projection 0.05 NM short of the fix is passed");
+    Check(!TrackLegPassed(10.0, 9.80), "0.20 NM short is not passed yet");
+    Check(TrackLegPassed(10.0, 11.0), "beyond the fix is passed");
+    Check(!TrackLegPassed(0.4, 0.45),
+          "a 0.4 NM leg is never passed by projection");
+}
+
+// ---- 直线段提前回正 -----------------------------------------------------------
+// 实飞 0.6.38（t=347~359）：切入航向上 25° 坡度一直保持到航向已过 13°，随后滚平
+// 又滑了 10°，航向总共过了 23°。新律要把"滚平期间还会转过的航向"从误差里扣掉。
+void TestRollOutAnticipation() {
+    using a333::RollOutHeadingDeg;
+    using a333::StraightHomingBankDeg;
+    Near(RollOutHeadingDeg(25.0, 269.0, 2.0), 11.8, 0.3,
+         "25 deg of bank at 269 kt still turns ~12 deg while rolling out");
+    // 实飞那一帧：航向 345.7，目标航迹 368.6（左侧 0.51 NM 的切入），坡度 +25。
+    const double oldBank = StraightHomingBankDeg(340.6, 345.7, -0.507, 2.84,
+                                                 1.4, 1.5, 25.0);
+    const double newBank = StraightHomingBankDeg(340.6, 345.7, -0.507, 2.84,
+                                                 1.4, 1.5, 25.0, 25.0, 269.0,
+                                                 2.0);
+    Near(oldBank, 25.0, 0.01, "the old law was still pinned at the limit");
+    Check(newBank > 10.0 && newBank < 20.0,
+          "the bank must already be coming off while 23 deg remain");
+    // 误差正好等于滚平航向：现在就应当回正。
+    Near(StraightHomingBankDeg(340.6, 356.77, -0.507, 2.84, 1.4, 1.5, 25.0,
+                               25.0, 269.0, 2.0),
+         0.0, 0.3, "roll out starts one roll-out heading before the target track");
+    // 背向目标转（坡度与误差反向）不提前。
+    Near(StraightHomingBankDeg(340.6, 345.7, -0.507, 2.84, 1.4, 1.5, 25.0,
+                               -25.0, 269.0, 2.0),
+         25.0, 0.01, "no anticipation while turning away from the target");
+    // 小坡度几乎不受影响；不给坡度（默认参数）时与旧律完全一致。
+    Near(StraightHomingBankDeg(340.6, 335.6, 0.0, 3.0, 1.4, 1.5, 25.0, 3.0,
+                               269.0, 2.0),
+         7.0, 0.3, "a 3 deg bank barely changes the command");
+    Check(StraightHomingBankDeg(340.6, 335.6, 0.0, 3.0, 1.4, 1.5, 25.0) ==
+              StraightHomingBankDeg(340.6, 335.6, 0.0, 3.0, 1.4, 1.5, 25.0, 0.0,
+                                    269.0, 2.0),
+          "bank 0 keeps the previous law");
+}
+
+} // namespace
+
+int main() {
+    TestSplitLegAcrossPseudoWaypoint();
+    TestOffsetPage();
+    TestOffsetGeometry();
+    TestOffsetPpos();
+    TestOffsetRejoin();
+    TestOffsetStart();
+    TestOffsetEngineHandoff();
+    TestFplnVerticalFields();
+    TestVerticalProfilePseudoWaypoints();
+    TestModeGates();
+    TestClimbAndBeforeTodPassThrough();
+    TestEstablishedDescentTakeoverAndSlew();
+    TestSelectedAltitudeLevelOff();
+    TestInvalidProfilesAndReset();
+    TestCdiLegGate();
+    TestRollOutAnticipation();
+    TestTrackLegPassed();
+    if (failures != 0) {
+        std::fprintf(stderr, "%d VNAV test(s) failed\n", failures);
+        return 1;
+    }
+    std::puts("VNAV parser/core tests passed");
+    return 0;
+}
