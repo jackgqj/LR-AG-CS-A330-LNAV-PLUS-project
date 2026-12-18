@@ -27,6 +27,7 @@
 #include "ap_state.h"
 #include "bank_controller.h"
 #include "cifp_rf.h"
+#include "dir_geom.h"
 #include "fpln.h"
 #include "flyby_bank.h"
 #include "guidance.h"
@@ -1547,6 +1548,18 @@ bool FillRfArcLeg(RouteLeg& leg, double entryLat, double entryLon,
     return true;
 }
 
+// A DIR replaces the route: every turn the engine and the bank law still hold
+// belongs to the route the pilot just abandoned (a latched fly-by corner, a
+// turn hold, the 1 s arc drop-out bridge).  Dropping them makes the engine
+// steer [present position -> direct target] from the first frame instead of
+// finishing the old corner first.
+void ResetDirTurnState() {
+    ResetRfArcRuntime();
+    g_turnMemBankDeg = 0.0;
+    g_turnMemT = -1000.0;
+    g_turnMemRollOut = false;
+}
+
 RouteSnapshot BuildRouteFromBook(const FplnBook& book, const AircraftState& st,
                                  const CdiInput& cdi, std::string& activeIdent,
                                  bool& hasNext, int& nextCourse) {
@@ -1682,6 +1695,7 @@ RouteSnapshot BuildRouteFromBook(const FplnBook& book, const AircraftState& st,
                 g_track.valid = false;   // the DIR leg bypasses leg tracking
                 D.lastCdiCourse = cdi.courseMagDeg;
                 D.lastCdiDist = cdi.distanceNm;
+                ResetDirTurnState();
                 Logf("E,t=%.1f,DIR entry target=%s dist=%.1f next=%s", g_clock,
                      target.c_str(), cdi.distanceNm, D.nextId.c_str());
                 if (fromNavdb) {
@@ -1697,26 +1711,26 @@ RouteSnapshot BuildRouteFromBook(const FplnBook& book, const AircraftState& st,
             // projection locks the route line well off the real direct course
             // (live 2026-12-15 KDJ: locked 60.6 vs FMS 82.1 - the aircraft flew
             // the FMS line, the plugin saw 1.2 NM of cross-track and rocked
-            // +/-25 deg of bank for the whole leg).  Rotate the line to the
-            // FMS course as soon as it really differs; the FMS distance is
-            // unreliable for a few seconds (it reported 472 NM), so keep the
-            // entry projection's length until it becomes plausible.
+            // +/-25 deg of bank for the whole leg).  As soon as the FMS course
+            // really differs, rebuild the leg from the aircraft's present
+            // position against the live CDI (see dir_geom.h): the target lands
+            // on the FMS direct line and the aircraft turns to it from where it
+            // is instead of finishing the old leg first.  The FMS distance is
+            // unreliable for a few seconds (it reported 472 NM), so the entry
+            // projection's length is kept until it becomes plausible.
             if (!D.fromNavdb && cdi.valid &&
                 std::abs(TurnDelta(D.lockedCourseMagDeg, cdi.courseMagDeg)) >
                     10.0) {
-                const double courseTrue =
-                    trueFromMagnetic(cdi.courseMagDeg, st.magVarDeg);
-                const double flown =
-                    distanceNm(D.startLat, D.startLon, st.lat, st.lon);
                 const double oldLen =
                     distanceNm(D.startLat, D.startLon, D.fixLat, D.fixLon);
-                const bool distPlausible =
-                    cdi.distanceNm > 0.2 && cdi.distanceNm < 300.0;
-                const double projectLen =
-                    distPlausible ? flown + cdi.distanceNm
-                                  : std::max(oldLen, 1.0);
-                destinationPoint(D.startLat, D.startLon, courseTrue, projectLen,
-                                 D.fixLat, D.fixLon);
+                const DirRelockGeometry relock =
+                    DirRelockFromCdi(st.lat, st.lon, cdi.courseMagDeg,
+                                     cdi.distanceNm, cdi.xtkNm, st.magVarDeg,
+                                     oldLen);
+                D.startLat = relock.startLat;
+                D.startLon = relock.startLon;
+                D.fixLat = relock.fixLat;
+                D.fixLon = relock.fixLon;
                 D.lockedCourseMagDeg = cdi.courseMagDeg;
                 const int rlr = NextLegRow(book, targetRow);
                 const int rnw = rlr >= 0 ? NextWptRow(book, rlr) : -1;
@@ -1727,9 +1741,10 @@ RouteSnapshot BuildRouteFromBook(const FplnBook& book, const AircraftState& st,
                         D.haveNext = true;
                     }
                 }
-                Logf("E,t=%.1f,DIR relock target=%s course=%.1f len=%.1f flown=%.1f cdi=%d",
-                     g_clock, D.targetId.c_str(), cdi.courseMagDeg, projectLen,
-                     flown, distPlausible ? 1 : 0);
+                ResetDirTurnState();
+                Logf("E,t=%.1f,DIR relock target=%s course=%.1f len=%.1f xtk=%.2f cdi=%d",
+                     g_clock, D.targetId.c_str(), cdi.courseMagDeg,
+                     relock.legLenNm, cdi.xtkNm, relock.distPlausible ? 1 : 0);
             }
             // Direct route from the locked geometry: aircraft -> target
             // (-> following fix, so the corner at the target still gets an arc).
@@ -2627,6 +2642,16 @@ void UpdateLnav(double dt) {
                              g_stat.lnav.turnProgress < 0.98)));
 
     // --- corner hold across an FMS sequence (see CornerHold) ---------------
+    // A DIR is an explicit pilot command that replaces the route, and the
+    // remembered route is exactly the geometry the DIR just replaced: holding
+    // it here threw the relocked direct leg away for 35 s and the aircraft flew
+    // the old waypoint's corner (live 2026-12-18 LUPMI, 0.37 NM off the FMS
+    // direct line afterwards).
+    if (g_hold.valid && D.active) {
+        Logf("E,t=%.1f,hold corner release id=%s (DIR %s)", g_clock,
+             g_hold.activeIdent.c_str(), D.targetId.c_str());
+        g_hold.valid = false;
+    }
     const double trackMagNow = magneticFromTrue(st.trackTrueDeg, st.magVarDeg);
     if (g_hold.valid) {
         const double offOutbound =
@@ -2675,7 +2700,7 @@ void UpdateLnav(double dt) {
     // "ROUTE HOLD" -> straight-leg law commanded -25 deg of bank in a 75 deg
     // right turn, the turn was abandoned 37 deg short and the aircraft flew
     // 1.3 NM wide).
-    if (!g_hold.valid && !g_forceCdi && g_stat.haveResult &&
+    if (!g_hold.valid && !g_forceCdi && !D.active && g_stat.haveResult &&
         g_haveLastRoute && g_haveLastCdiCourse) {
         const LnavResult& prev = g_stat.lnav;
         const double cdiJump =

@@ -6,7 +6,7 @@
 
 ## 中文
 
-面向 X-Plane 12 **Calibra / AG / LR A330-200** 的原生 XPLM 插件，提供 LNAV 横向引导。
+面向 X-Plane 12 **Calibra / AG / LR A330-200** 的原生 XPLM 插件，提供 LNAV / VNAV 横向与垂直引导。
 
 ### 特性
 
@@ -17,7 +17,7 @@
 - 航段跟踪、DIR、HOLD 交接、RF 弧段。
 - 日志：`<X-Plane>/Output/A333NavPlus.log`。
 
-当前版本：`1.0-cpp`。
+当前版本：`1.0.1-cpp`。
 
 ### 使用方式
 
@@ -89,7 +89,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\deploy-cpp.ps1
 
 ## English
 
-A native XPLM plugin for the **Calibra / AG / LR A330-200** in X-Plane 12, providing LNAV lateral guidance.
+A native XPLM plugin for the **Calibra / AG / LR A330-200** in X-Plane 12, providing LNAV / VNAV lateral and vertical guidance.
 
 ### Features
 
@@ -100,7 +100,7 @@ A native XPLM plugin for the **Calibra / AG / LR A330-200** in X-Plane 12, provi
 - Leg tracking, DIR, HOLD handover, RF arcs.
 - Log: `<X-Plane>/Output/A333NavPlus.log`.
 
-Current version: `1.0-cpp`.
+Current version: `1.0.1-cpp`.
 
 ### Usage
 

@@ -50,7 +50,7 @@ namespace {
 using namespace lvnv;
 using namespace a333;
 
-constexpr const char* kBuild = "1.0-cpp";
+constexpr const char* kBuild = "1.0.1-cpp";
 constexpr const char* kLogName = "A333NavPlus.log";
 
 //*************************************************************************************--

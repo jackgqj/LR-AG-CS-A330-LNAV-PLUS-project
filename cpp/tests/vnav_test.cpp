@@ -3,6 +3,7 @@
 #include <string>
 
 #include "ap_state.h"
+#include "dir_geom.h"
 #include "flyby_bank.h"
 #include "fpln.h"
 #include "guidance.h"
@@ -1328,6 +1329,72 @@ void TestRollOutAnticipation() {
           "bank 0 keeps the previous law");
 }
 
+// ---- DIR 重锁几何 -----------------------------------------------------------
+// 实飞 2026-12-18 LUPMI：FMS 的直飞线从按下 DIR 的位置出发，FMS 把 CDI 切到直飞
+// 航段时飞机已经偏在线外 0.67 NM。重锁必须从飞机当前位置出发，把目标点放到 FMS
+// 直飞线上；沿航向从飞机位置直接投影出来的目标点会平行偏在线外 0.67 NM。
+void TestDirRelockGeometry() {
+    using a333::DirRelockFromCdi;
+    const double acLat = 29.261791;
+    const double acLon = 91.697778;
+    const double magVar = 0.16;
+    const double courseMag = 80.5;
+    const double courseTrue = lvnv::trueFromMagnetic(courseMag, magVar);
+    const double dist = 68.9;
+    const double xtkLeft = 0.67;
+
+    // FMS 直飞线的参考线：过飞机垂足、沿 FMS 航向。xtkLeft > 0 = 飞机在线左侧。
+    auto fmsLine = [&](double xtk, double& footLat, double& footLon,
+                       double& aheadLat, double& aheadLon) {
+        const double perp = xtk >= 0.0 ? courseTrue + 90.0 : courseTrue - 90.0;
+        lvnv::destinationPoint(acLat, acLon, perp, std::abs(xtk), footLat, footLon);
+        lvnv::destinationPoint(footLat, footLon, courseTrue, 100.0, aheadLat,
+                               aheadLon);
+    };
+
+    const a333::DirRelockGeometry g =
+        DirRelockFromCdi(acLat, acLon, courseMag, dist, xtkLeft, magVar, 3.5);
+    Check(g.startLat == acLat && g.startLon == acLon,
+          "the relocked direct leg must start at the aircraft");
+    Check(g.distPlausible, "a 68.9 NM FMS distance must be plausible");
+    Near(g.legLenNm, dist, 0.05,
+         "the relocked leg must be the FMS remaining distance");
+    double footLat = 0.0, footLon = 0.0, aheadLat = 0.0, aheadLon = 0.0;
+    fmsLine(xtkLeft, footLat, footLon, aheadLat, aheadLon);
+    Near(lvnv::crossTrackNm(acLat, acLon, footLat, footLon, aheadLat, aheadLon),
+         -xtkLeft, 0.01, "reference: the aircraft is xtk left of the FMS line");
+    Near(lvnv::crossTrackNm(g.fixLat, g.fixLon, footLat, footLon, aheadLat,
+                            aheadLon),
+         0.0, 0.01, "the relocked target must sit on the FMS direct line");
+    Near(lvnv::normalize180(lvnv::bearingTrue(g.startLat, g.startLon, g.fixLat,
+                                              g.fixLon) - courseTrue),
+         lvnv::rad2deg(std::atan2(xtkLeft, dist)), 0.05,
+         "the leg must converge on the FMS line from the aircraft's side");
+
+    // 飞机在直线右侧：镜像。
+    const a333::DirRelockGeometry gr =
+        DirRelockFromCdi(acLat, acLon, courseMag, dist, -xtkLeft, magVar, 3.5);
+    fmsLine(-xtkLeft, footLat, footLon, aheadLat, aheadLon);
+    Near(lvnv::crossTrackNm(gr.fixLat, gr.fixLon, footLat, footLon, aheadLat,
+                            aheadLon),
+         0.0, 0.01,
+         "a target projected for an aircraft right of the line must sit on it");
+    Near(lvnv::normalize180(lvnv::bearingTrue(gr.startLat, gr.startLon,
+                                              gr.fixLat, gr.fixLon) - courseTrue),
+         -lvnv::rad2deg(std::atan2(xtkLeft, dist)), 0.05,
+         "the mirrored leg must converge from the right");
+
+    // 按下 DIR 后 FMS 距离还是乱的（报过 472 NM）：只取航向，长度沿用进入时的投影。
+    const a333::DirRelockGeometry gf =
+        DirRelockFromCdi(acLat, acLon, courseMag, 472.0, xtkLeft, magVar, 3.5);
+    Check(!gf.distPlausible, "a 472 NM FMS distance must not be plausible");
+    Near(gf.legLenNm, 3.5, 0.01,
+         "an implausible distance must keep the entry length");
+    Near(lvnv::normalize180(lvnv::bearingTrue(gf.startLat, gf.startLon,
+                                              gf.fixLat, gf.fixLon) - courseTrue),
+         0.0, 0.01, "the fallback leg must follow the FMS course");
+}
+
 } // namespace
 
 int main() {
@@ -1348,6 +1415,7 @@ int main() {
     TestCdiLegGate();
     TestRollOutAnticipation();
     TestTrackLegPassed();
+    TestDirRelockGeometry();
     if (failures != 0) {
         std::fprintf(stderr, "%d VNAV test(s) failed\n", failures);
         return 1;
