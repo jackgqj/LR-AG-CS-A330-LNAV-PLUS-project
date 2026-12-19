@@ -31,6 +31,7 @@
 #include "fpln.h"
 #include "flyby_bank.h"
 #include "guidance.h"
+#include "hold_logic.h"
 #include "nav_resolver.h"
 #include "offset_geom.h"
 #include "rudder_controller.h"
@@ -459,6 +460,7 @@ RouteSnapshot BuildSyntheticRoute(const FplnPage& page, const AircraftState& st,
 struct BookRow {
     bool leg = false;
     std::string ident;   // waypoint
+    bool overfly = false;   // U+0394 (delta) fix: cross before turning
     int course = 0;      // leg
     int dist = 0;        // leg
     bool arc = false;    // RF leg ("05 ARC"): course is the entry tangent
@@ -639,6 +641,7 @@ void RebuildBook() {
             BookRow row;
             row.leg = it.leg;
             row.ident = it.leg ? std::string() : it.ident;
+            row.overfly = it.overfly;
             row.course = it.course;
             row.dist = it.dist;
             row.arc = it.arc;
@@ -743,6 +746,16 @@ int PrevWptRow(const FplnBook& b, int legRow) {
 int NextLegRow(const FplnBook& b, int wptRow) {
     for (int i = wptRow + 1; i < static_cast<int>(b.rows.size()); ++i) {
         if (b.rows[i].leg) return i;
+    }
+    return -1;
+}
+
+// Waypoint row for an identifier (needed to find the leg after a HOLD when the
+// DIR branch was active and no RouteTrack exists for it).
+int FindWptRowByIdent(const FplnBook& b, const std::string& ident) {
+    if (ident.empty()) return -1;
+    for (int i = 0; i < static_cast<int>(b.rows.size()); ++i) {
+        if (!b.rows[i].leg && b.rows[i].ident == ident) return i;
     }
     return -1;
 }
@@ -1388,11 +1401,11 @@ struct DirMode {
     // PD307, then ROUTE HOLD -> GPS CDI).
     double lastCdiCourse = 0.0;
     double lastCdiDist = 0.0;
-    // Geometry source of the locked direct leg.  When the target fix is not in
-    // the nav database the line is projected from the CDI, and the FMS course
-    // may still be the OLD leg's for a few frames (see the re-lock in
-    // BuildRouteFromBook).
-    bool fromNavdb = false;
+    // True when the direct target came from the nav database.  navFixLat/Lon
+    // remain the ground truth even after a consistent CDI relock replaces
+    // fixLat/fixLon with a reconstructed point on the live FMS line.
+    bool navFixValid = false;
+    double navFixLat = 0.0, navFixLon = 0.0;
     double lockedCourseMagDeg = 0.0;
 };
 DirMode D;
@@ -1412,6 +1425,11 @@ struct HoldHandover {
     double t = 0.0;
     std::string fixId;
     int postCourse = 0;   // page course of the leg after the hold
+    // The hold was inserted at the target of a DIR whose T-P marker was
+    // already on the FPLN (live 2026-12-19).  That same marker must not be
+    // mistaken for a new "DIR out of the hold" command on the next frame.
+    bool fromDir = false;
+    std::string dirTarget;
 };
 HoldHandover HH;
 
@@ -1638,6 +1656,8 @@ RouteSnapshot BuildRouteFromBook(const FplnBook& book, const AircraftState& st,
                 D.startLon = st.lon;
                 bool ok = false;
                 bool fromNavdb = false;
+                bool navFixValid = false;
+                double navFixLat = 0.0, navFixLon = 0.0;
                 double navDist = 0.0;
                 {
                     std::vector<std::string> one(1, target);
@@ -1647,23 +1667,24 @@ RouteSnapshot BuildRouteFromBook(const FplnBook& book, const AircraftState& st,
                         const double d =
                             distanceNm(st.lat, st.lon, out[0].lat, out[0].lon);
                         navDist = d;
-                        if (d > 0.2 &&
-                            std::abs(d - cdi.distanceNm) <=
-                                std::max(5.0, 0.3 * cdi.distanceNm)) {
-                            D.fixLat = out[0].lat;
-                            D.fixLon = out[0].lon;
-                            ok = true;
-                        } else if (d > 0.2 && d < 0.25 * cdi.distanceNm) {
-                            // The FMS remaining distance is nonsense: right after
-                            // a DIR the Calibra FMS reported T-P -> LS803 as 640
-                            // NM with the fix 2 NM ahead, and projecting the fix
-                            // from that distance put the direct leg 640 NM down
-                            // the course (the next corner and its turn were lost).
-                            // The nav database is the only usable geometry here.
+                        if (d > 0.2) {
+                            // The database target is ground truth.  Do not throw it
+                            // away because the CDI still reports the old leg:
+                            // live 2026-12-19 HOLD->DIR (SUBKU, DIR OMUDI) kept
+                            // cdi.distanceNm on the hold fix (16.2 NM, xtk -14.58)
+                            // while OMUDI was 52.25 NM away.  The old mismatch
+                            // test discarded the real fix, projected a target ~9 NM
+                            // past SUBKU from that stale CDI, and the next frame's
+                            // CDI flip relocked from the wrong line.  The resolver
+                            // already picks only the nearest occurrence within
+                            // 500 NM and rejects farther ones.
                             D.fixLat = out[0].lat;
                             D.fixLon = out[0].lon;
                             ok = true;
                             fromNavdb = true;
+                            navFixValid = true;
+                            navFixLat = out[0].lat;
+                            navFixLon = out[0].lon;
                         }
                     }
                 }
@@ -1681,6 +1702,32 @@ RouteSnapshot BuildRouteFromBook(const FplnBook& book, const AircraftState& st,
                     }
                     destinationPoint(onLat, onLon, courseTrue, cdi.distanceNm,
                                      D.fixLat, D.fixLon);
+                }
+                // A target change can arrive after the FMS CDI has already
+                // switched to the new direct line (live 1.0.6 t=440.6: target
+                // PD507→SS200, cdi course249.0, dist29.25≈navdb29.28, xtk6.64
+                // left while the aircraft was still on the old line).  The
+                // generic entry above starts at the aircraft → again the
+                // diagonal instead of the ND-drawn FMS line.  If the CDI line
+                // reconstructs the nav target and is capturable by the ±45°
+                // direct intercept, adopt its foot→target geometry now.
+                if (ok && cdi.valid) {
+                    const double initialLen = distanceNm(
+                        D.startLat, D.startLon, D.fixLat, D.fixLon);
+                    const DirRelockGeometry entry =
+                        DirRelockFromCdi(st.lat, st.lon, cdi.courseMagDeg,
+                                         cdi.distanceNm, cdi.xtkNm,
+                                         st.magVarDeg, initialLen);
+                    if (DirRelockLineCapturable(entry, cdi.xtkNm) &&
+                        DirRelockMatchesFix(entry, navFixLat, navFixLon)) {
+                        D.startLat = entry.startLat;
+                        D.startLon = entry.startLon;
+                        D.fixLat = entry.fixLat;
+                        D.fixLon = entry.fixLon;
+                        Logf("E,t=%.1f,DIR entry FMS line target=%s course=%.1f len=%.1f xtk=%.2f",
+                             g_clock, target.c_str(), cdi.courseMagDeg,
+                             entry.legLenNm, cdi.xtkNm);
+                    }
                 }
                 const int nlr = NextLegRow(book, targetRow);
                 const int nw = nlr >= 0 ? NextWptRow(book, nlr) : -1;
@@ -1702,49 +1749,79 @@ RouteSnapshot BuildRouteFromBook(const FplnBook& book, const AircraftState& st,
                     Logf("E,t=%.1f,DIR fix from navdb target=%s cdi=%.1f nav=%.2f",
                          g_clock, target.c_str(), cdi.distanceNm, navDist);
                 }
-                D.fromNavdb = fromNavdb;
+                D.navFixValid = navFixValid;
+                D.navFixLat = navFixLat;
+                D.navFixLon = navFixLon;
                 D.lockedCourseMagDeg = cdi.courseMagDeg;
             }
-            // A target fix that is not in the nav database forces the line to
-            // be projected from the CDI.  Right after the DIR key press the FMS
-            // still reports the OLD leg's course for a frame or two, so that
-            // projection locks the route line well off the real direct course
-            // (live 2026-12-15 KDJ: locked 60.6 vs FMS 82.1 - the aircraft flew
-            // the FMS line, the plugin saw 1.2 NM of cross-track and rocked
-            // +/-25 deg of bank for the whole leg).  As soon as the FMS course
-            // really differs, rebuild the leg from the aircraft's present
-            // position against the live CDI (see dir_geom.h): the target lands
-            // on the FMS direct line and the aircraft turns to it from where it
-            // is instead of finishing the old leg first.  The FMS distance is
-            // unreliable for a few seconds (it reported 472 NM), so the entry
-            // projection's length is kept until it becomes plausible.
-            if (!D.fromNavdb && cdi.valid &&
-                std::abs(TurnDelta(D.lockedCourseMagDeg, cdi.courseMagDeg)) >
-                    10.0) {
+            // Right after the DIR key press the FMS still reports the OLD leg's
+            // course for a frame or two, so the entry projection can lock the
+            // route line well off the real direct course (live 2026-12-15 KDJ:
+            // locked 60.6 vs FMS 82.1).  As soon as the FMS course really
+            // differs, rebuild against the live CDI (see dir_geom.h): the leg
+            // now starts at the foot on the FMS course line, exactly as the ND
+            // draws it, not at the aircraft's position.  A smaller 0.5 deg
+            // trigger also catches a line recalculated by a flight-plan edit:
+            // inserting HOLD at SS200 while cleared direct to SS200 changed the
+            // FMS course 251.8 -> 248.4 at t=442.9 and the 10 deg trigger kept
+            // the old line, leaving the aircraft 1.5 NM beside the drawn route.
+            // If the target is in the nav database, only trust that rebuild
+            // when its reconstructed target agrees with the real fix: after
+            // HOLD->DIR the CDI can describe a line through the fix that is
+            // 24 deg off the direct course (live 2026-12-19 OMUDI).  Otherwise
+            // keep the database target and start the direct leg from the
+            // present position.  The FMS distance is unreliable for a few
+            // seconds (it reported 472 NM), so the entry projection's length is
+            // kept until it is plausible.
+            if (cdi.valid &&
+                a333::DirCourseChangedForRelock(D.lockedCourseMagDeg,
+                                                cdi.courseMagDeg)) {
                 const double oldLen =
                     distanceNm(D.startLat, D.startLon, D.fixLat, D.fixLon);
                 const DirRelockGeometry relock =
                     DirRelockFromCdi(st.lat, st.lon, cdi.courseMagDeg,
                                      cdi.distanceNm, cdi.xtkNm, st.magVarDeg,
                                      oldLen);
-                D.startLat = relock.startLat;
-                D.startLon = relock.startLon;
-                D.fixLat = relock.fixLat;
-                D.fixLon = relock.fixLon;
-                D.lockedCourseMagDeg = cdi.courseMagDeg;
-                const int rlr = NextLegRow(book, targetRow);
-                const int rnw = rlr >= 0 ? NextWptRow(book, rlr) : -1;
-                if (rnw >= 0) {
-                    bool nf = false;
-                    if (PlaceFixFrom(book, rnw, D.fixLat, D.fixLon,
-                                     st.magVarDeg, D.nextLat, D.nextLon, nf)) {
-                        D.haveNext = true;
+                const bool useRelock =
+                    !D.navFixValid ||
+                    DirRelockMatchesFix(relock, D.navFixLat, D.navFixLon);
+                if (useRelock) {
+                    D.startLat = relock.startLat;
+                    D.startLon = relock.startLon;
+                    D.fixLat = relock.fixLat;
+                    D.fixLon = relock.fixLon;
+                    const int rlr = NextLegRow(book, targetRow);
+                    const int rnw = rlr >= 0 ? NextWptRow(book, rlr) : -1;
+                    if (rnw >= 0) {
+                        bool nf = false;
+                        if (PlaceFixFrom(book, rnw, D.fixLat, D.fixLon,
+                                         st.magVarDeg, D.nextLat, D.nextLon, nf)) {
+                            D.haveNext = true;
+                        }
                     }
+                    Logf("E,t=%.1f,DIR relock target=%s course=%.1f len=%.1f xtk=%.2f cdi=%d",
+                         g_clock, D.targetId.c_str(), cdi.courseMagDeg,
+                         relock.legLenNm, cdi.xtkNm,
+                         relock.distPlausible ? 1 : 0);
+                } else {
+                    // The live CDI is not a usable description of the direct
+                    // course (HOLD->DIR 2026-12-19: course 290.9 with xtk 21.16
+                    // and the target 52.33 NM away; the reconstructed target
+                    // missed OMUDI by 4.4 NM).  Keep the nav-database target
+                    // and start a clean direct leg from the present position.
+                    const double errNm =
+                        distanceNm(relock.fixLat, relock.fixLon,
+                                   D.navFixLat, D.navFixLon);
+                    D.startLat = st.lat;
+                    D.startLon = st.lon;
+                    D.fixLat = D.navFixLat;
+                    D.fixLon = D.navFixLon;
+                    Logf("E,t=%.1f,DIR relock rejected target=%s course=%.1f len=%.1f xtk=%.2f err=%.2f nm navdb=1",
+                         g_clock, D.targetId.c_str(), cdi.courseMagDeg,
+                         relock.legLenNm, cdi.xtkNm, errNm);
                 }
+                D.lockedCourseMagDeg = cdi.courseMagDeg;
                 ResetDirTurnState();
-                Logf("E,t=%.1f,DIR relock target=%s course=%.1f len=%.1f xtk=%.2f cdi=%d",
-                     g_clock, D.targetId.c_str(), cdi.courseMagDeg,
-                     relock.legLenNm, cdi.xtkNm, relock.distPlausible ? 1 : 0);
             }
             // Direct route from the locked geometry: aircraft -> target
             // (-> following fix, so the corner at the target still gets an arc).
@@ -2018,6 +2095,18 @@ RouteSnapshot BuildRouteFromBook(const FplnBook& book, const AircraftState& st,
     r.activeWpt = 1;
     r.activeLeg = 0;
     r.nextLeg = r.legCount > 1 ? 1 : -1;
+    // A fly-over fix (Δ) must be crossed before turning.  The guidance engine
+    // only knows fly-by corners, so hide the following leg from it while the
+    // active endpoint is overfly: it then flies straight to the fix instead of
+    // starting the arc early.  Once track advances the next active leg has its
+    // own nextLeg and turns normally.  Live 2026-12-19 ZSPD RWY34L departure:
+    // DE34LΔ followed by HSH; the engine rolled to 25 deg bank 0.5 NM before
+    // DER, overshot the 15 deg outbound to 35 deg and swung back to 3.5 deg.
+    if (g_track.wptRow >= 0 &&
+        g_track.wptRow < static_cast<int>(book.rows.size()) &&
+        book.rows[static_cast<size_t>(g_track.wptRow)].overfly) {
+        r.nextLeg = -1;
+    }
     r.activeId = activeIdent;
     return r;
 }
@@ -2309,11 +2398,25 @@ double BankTargetFromGuidanceCore(const LnavResult& l, const AircraftState& st,
         return clampd(g_turnMemBankDeg, -g_cfg.lnavBankMaxDeg, g_cfg.lnavBankMaxDeg);
     }
 
-    return StraightHomingBankDeg(l.desiredCourseMagDeg, trackMag,
+    // The engine's straight-leg cross-track safety net bends desiredCourseMagDeg
+    // by the intercept before we get here; using it as the homing reference
+    // would subtract that intercept a second time (see
+    // StraightLegHomingReferenceMagDeg).
+    // A DIR leg is a direct approach to a fix from wherever the turn started.
+    // Its turn can leave a much larger cross-track than an ordinary leg, and
+    // the default 30 deg intercept then needs more distance to get back than
+    // remains: the aircraft flies the intercept course through the abeam point
+    // and never closes on the fix (live 2026-12-19 HOLD at UNTAN -> DIR UNTAN:
+    // cur=trk=247.1, err=0, cmd=0 for minutes with res.xtk=-4.07 NM at 4.13 NM
+    // from the fix).  Use the engine's direct-intercept allowance for DIR only;
+    // ordinary route legs keep the 30 deg cap.
+    const double maxInterceptDeg =
+        D.active ? g_cfg.lnavDirectInterceptDeg : 30.0;
+    return StraightHomingBankDeg(StraightLegHomingReferenceMagDeg(l), trackMag,
                                  xtkRight, l.distanceNm,
                                  g_cfg.lnavBankKTrack, g_cfg.lnavBankKXtk,
                                  g_cfg.lnavBankMaxDeg, st.bankDeg, st.gsKts,
-                                 kRollOutRateDegPerSec);
+                                 kRollOutRateDegPerSec, maxInterceptDeg);
 }
 
 // OFFSET on an ordinary fly-by corner: the inside keeps the planned radius
@@ -2539,21 +2642,45 @@ void UpdateLnav(double dt) {
     // fly.  Hand the lateral axis back to the model's native LNAV at the hold
     // fix, and take it back once the FMS is on the post-hold leg.
     // A DIR (T-P marker on the F-PLN page) is an explicit pilot command and the
-    // model's native LNAV starts flying it at once.  It therefore overrides the
-    // hold handover: the resume conditions below look for the post-hold leg, so
-    // they never match a direct leg and the plugin would only grab the guidance
-    // back seconds later, several miles off the direct track (live 2026-12-12).
+    // model's native LNAV starts flying it at once.  It therefore overrides a
+    // hold handover that was already running: the resume conditions below look
+    // for the post-hold leg, so they never match a direct leg and the plugin
+    // would only grab the guidance back seconds later, several miles off the
+    // direct track (live 2026-12-12).
+    //
+    // The reverse order also matters (live 2026-12-19): first DIR to DALIM
+    // (T-P still shown), then a HOLD inserted at DALIM.  The DIR branch returns
+    // before leg tracking, so g_track is not valid and the old !dirPressed gate
+    // blocked the handover forever (the page still showed T-P when the CDI
+    // reached 1.67 NM).  The active fix is therefore the DIR target while DIR
+    // is active, and a DIR marker that was already present when the hold was
+    // armed ("fromDir") is not a new command to leave the hold.
     std::string dirTarget;
     int dirTargetRow = -1;
     int dirLegRow = -1;
-    const bool dirPressed =
+    // A T-P marker that survived after its DIR already completed (DIR exit)
+    // must not act as a fresh pilot command.  BuildRouteFromBook already uses
+    // g_dirCompletedTarget to suppress DIR re-entry; use the same suppression
+    // here or a HOLD handed over at the following fix is released again on the
+    // next frame (live 2026-12-19 1.0.4: HOLD at SS200 after DIR PD507, 388
+    // handover/release pairs in five seconds, native LNAV never stayed in).
+    const bool dirMarkerVisible =
         g_book.valid && BookDirTarget(g_book, dirTarget, dirTargetRow, dirLegRow);
+    const bool dirPressed =
+        dirMarkerVisible &&
+        !a333::HoldDirMarkerIsStale(true, dirTarget, g_dirCompletedTarget);
+    bool releasedForDirThisFrame = false;
     if (HH.active) {
-        if (dirPressed) {
+        const bool dirReleases =
+            a333::HoldReleasedByDir(HH.fromDir, HH.dirTarget, dirPressed,
+                                    dirTarget);
+        if (dirReleases) {
             Logf("E,t=%.1f,HOLD release %s (DIR %s)", g_clock, HH.fixId.c_str(),
                  dirTarget.c_str());
             HH = HoldHandover{};
+            releasedForDirThisFrame = true;
         } else {
+            if (!dirPressed) HH.fromDir = false;
             ReleaseLnav();
             g_stat.haveResult = false;
             g_stat.engaged = false;
@@ -2583,32 +2710,48 @@ void UpdateLnav(double dt) {
             return;
         }
     }
-    // A DIR also disarms a fresh handover: with the direct target close to the
-    // hold fix the distance test below would re-arm on the very next frame and
-    // drop the plugin back to native LNAV.
-    if (!dirPressed && !g_holds.empty() && cdi.distanceNm < 3.0) {
-        const std::string activeId = g_track.valid ? g_track.fixId : std::string();
-        for (const a333::FplnHold& h : g_holds) {
-            if (h.fix.empty() || h.fix != activeId) continue;
-            HH.active = true;
-            HH.t = g_clock;
-            HH.fixId = h.fix;
-            HH.postCourse = 0;
-            if (g_track.valid) {
-                const int nl = NextLegRow(g_book, g_track.wptRow);
-                if (nl >= 0) HH.postCourse = g_book.rows[static_cast<size_t>(nl)].course;
+    // Do not re-arm on the frame a hold handover was just released by a DIR:
+    // g_track still holds the old hold fix until the DIR branch rebuilds the
+    // route later in this same UpdateLnav call.  On the following frames the
+    // active fix is D.targetId, so a DIR target that merely happens to be near
+    // the old hold fix no longer re-arms it (the live 2026-12-12 issue).
+    if (!releasedForDirThisFrame && !g_holds.empty() && cdi.distanceNm < 3.0) {
+        const std::string activeId = a333::HoldHandoverActiveFix(
+            D.active, D.targetId, g_track.valid, g_track.fixId);
+        if (!activeId.empty()) {
+            int activeWptRow = -1;
+            if (D.active) {
+                if (dirPressed && dirTarget == activeId) activeWptRow = dirTargetRow;
+                else activeWptRow = FindWptRowByIdent(g_book, activeId);
+            } else if (g_track.valid) {
+                activeWptRow = g_track.wptRow;
             }
-            // exitfield=1 means the FPLN hold row already reads HOLD, i.e. the
-            // FMS is leaving this hold (it is blank at the fix and EXIT while
-            // holding), so this frame is late by one hold.
-            Logf("E,t=%.1f,HOLD handover %s d=%.1f post=%d exitfield=%d", g_clock,
-                 h.fix.c_str(), cdi.distanceNm, HH.postCourse, h.armed ? 1 : 0);
-            ReleaseLnav();
-            g_stat.haveResult = false;
-            g_stat.engaged = false;
-            g_stat.cdi = cdi;
-            g_stat.note = "HOLD " + h.fix + ": native LNAV";
-            return;
+            for (const a333::FplnHold& h : g_holds) {
+                if (h.fix.empty() || h.fix != activeId) continue;
+                HH.active = true;
+                HH.t = g_clock;
+                HH.fixId = h.fix;
+                HH.postCourse = 0;
+                HH.fromDir =
+                    a333::HoldArmedUnderDir(D.active, dirPressed, dirTarget, h.fix);
+                HH.dirTarget = HH.fromDir ? dirTarget : std::string();
+                if (activeWptRow >= 0) {
+                    const int nl = NextLegRow(g_book, activeWptRow);
+                    if (nl >= 0)
+                        HH.postCourse = g_book.rows[static_cast<size_t>(nl)].course;
+                }
+                // exitfield=1 means the FPLN hold row already reads HOLD, i.e. the
+                // FMS is leaving this hold (it is blank at the fix and EXIT while
+                // holding), so this frame is late by one hold.
+                Logf("E,t=%.1f,HOLD handover %s d=%.1f post=%d exitfield=%d", g_clock,
+                     h.fix.c_str(), cdi.distanceNm, HH.postCourse, h.armed ? 1 : 0);
+                ReleaseLnav();
+                g_stat.haveResult = false;
+                g_stat.engaged = false;
+                g_stat.cdi = cdi;
+                g_stat.note = "HOLD " + h.fix + ": native LNAV";
+                return;
+            }
         }
     }
 
@@ -3156,4 +3299,3 @@ double LnavBankOut() { return L.out; }
 double LnavRudderOut() { return Y.out; }
 
 } // namespace a333
-

@@ -50,7 +50,7 @@ namespace {
 using namespace lvnv;
 using namespace a333;
 
-constexpr const char* kBuild = "1.0.1-cpp";
+constexpr const char* kBuild = "1.0.7-cpp";
 constexpr const char* kLogName = "A333NavPlus.log";
 
 //*************************************************************************************--
@@ -149,6 +149,7 @@ using CduRows = a333::CduRows;
 using a333::CduSignature;
 using a333::FplnItem;
 using a333::FplnPage;
+using a333::FplnPageIdentity;
 using a333::ParseFpln;
 using a333::SelectActiveByLegCourse;
 using a333::TrimTrailing;
@@ -167,26 +168,17 @@ void DumpCdu(const char* tag, const CduRows& rows) {
     }
 }
 
-// Content signature of a page: idents + leg courses/distances only.  The raw
-// CduSignature includes the UTC / SPD / ALT columns, which change every second
-// in flight, so every scan looked like a pilot edit and the whole route was
-// re-scanned and re-selected every ~5 s (124 BK commits in one 15 min flight,
-// with the leg track re-initialised each time).
+// Content signature of a page: stable waypoint/leg structure + HOLD armed
+// flag.  The raw CduSignature includes UTC / SPD / ALT columns that change
+// every second, and the active leg's printed BRG/TRK + rounded distance are
+// recalculated on every frame or turn (live 2026-12-19 ZSPD34L: BRG went
+// 350,...344,341,338,334,328 within 1 s) — using those made every 5 s poll look
+// like a pilot edit and made a six-read scan collect the same page six times.
+// FplnPageIdentity keeps only ident/leg-pattern/hold-fix; append the HOLD field
+// here because EXIT -> HOLD flips must still trigger a rescan.
 std::string PageContentSig(const CduRows& rows) {
     const FplnPage p = ParseFpln(rows);
-    std::string s;
-    for (const FplnItem& it : p.items) {
-        if (it.leg) {
-            s += 'L';
-            s += std::to_string(it.course);
-            s += '/';
-            s += std::to_string(it.dist);
-        } else {
-            s += 'W';
-            s += it.ident;
-        }
-        s += '|';
-    }
+    std::string s = FplnPageIdentity(rows);
     // The hold field flips EXIT -> HOLD when the FMS arms the hold; that edit
     // must trigger a rescan or the book keeps the unarmed copy.
     for (const a333::FplnHold& h : p.holds) {
@@ -532,7 +524,9 @@ void ScanStart() {
         g_pageValid = true;
         Logf("SC,p1,active=%s,next=%d,dist=%d", p.activeIdent.c_str(), p.nextCourse, p.nextDist);
     }
-    S.lastSig = CduSignature(rows);
+    // Structural identity, not raw text: the active leg's BRG prediction
+    // changes while the page is open (see FplnPageIdentity).
+    S.lastSig = FplnPageIdentity(rows);
     S.scanSigs.clear();
     S.scanSigs[1] = PageContentSig(rows);
     S.activePage = 1;
@@ -602,7 +596,11 @@ void UpdateScan() {
 
     if (S.state == 1) {
         const CduRows rows = ReadCdu(R.cdu2);
-        const std::string sig = CduSignature(rows);
+        // Compare parsed structure, not raw text: the BRG/rounded distance on
+        // the active leg keeps changing while the scan presses Page Down, so
+        // a text comparison treated the same page as six new pages (live
+        // 2026-12-19 leading to BK rows=48 with a duplicated route).
+        const std::string sig = FplnPageIdentity(rows);
         // Only FPLN pages carry "FROM" on the title row.  Scrolling past the
         // end of the stack used to capture other FMS pages and splice their
         // rows into the route book (live 2026-12-16: 6 pages / 48 rows, then a

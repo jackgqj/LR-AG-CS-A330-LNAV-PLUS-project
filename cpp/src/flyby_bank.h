@@ -34,15 +34,25 @@ inline double RollOutHeadingDeg(double bankDeg, double gsKts,
 // roll-out will still consume is taken off the error, but only while the
 // aircraft is already turning towards the target.  bankDeg = 0 (the default)
 // leaves the law exactly as it was.
+//
+// maxInterceptDeg is the cross-track intercept cap.  Normal legs use 30 (the
+// previous fixed cap).  A DIR leg may use the engine's direct-intercept cap
+// (45): after a HOLD at high speed the aircraft can be over 10 NM off the
+// start->fix line with the fix already less than 20 NM away; a 30 deg cap needs
+// more along-track distance than remains and never captures before the fix
+// (live 2026-12-19: T-P UNTAN, track stayed 247 deg exactly on the 30 deg
+// intercept with the target 4.1 NM abeam, then it kept flying past the fix).
 inline double StraightHomingBankDeg(double courseMagDeg, double trackMagDeg,
                                     double xtkRightNm, double distanceNm,
                                     double kTrack, double kXtk,
                                     double maxBankDeg, double bankDeg = 0.0,
                                     double gsKts = 0.0,
-                                    double rollRateDegPerSec = 2.0) {
+                                    double rollRateDegPerSec = 2.0,
+                                    double maxInterceptDeg = 30.0) {
     const double lookahead = lvnv::clampd(0.5 * distanceNm, 1.5, 5.0);
+    const double cap = std::max(0.0, maxInterceptDeg);
     const double interceptDeg = lvnv::clampd(
-        kXtk * lvnv::rad2deg(std::atan2(xtkRightNm, lookahead)), -30.0, 30.0);
+        kXtk * lvnv::rad2deg(std::atan2(xtkRightNm, lookahead)), -cap, cap);
     const double desiredTrack = courseMagDeg - interceptDeg;
     double err = lvnv::normalize180(desiredTrack - trackMagDeg);
     if (bankDeg * err > 0.0) {
@@ -51,6 +61,20 @@ inline double StraightHomingBankDeg(double courseMagDeg, double trackMagDeg,
         err -= (err > 0.0 ? rollOut : -rollOut);
     }
     return lvnv::clampd(kTrack * err, -maxBankDeg, maxBankDeg);
+}
+
+// Reference course for the straight-leg homing bank law above.  With the A333
+// engine configuration (lnavXtkControlEnable = 0) desiredCourseMagDeg is the
+// plain leg course for small cross-track.  Once the engine's straight-leg
+// cross-track safety net holds (|route xtk| > 1 NM), however, the engine bends
+// desiredCourseMagDeg toward the course by up to 30 deg.  The bank law builds
+// its own homing target from xtk, so feeding it that already-bent desired course
+// subtracts the same intercept twice and makes the aircraft settle on a
+// parallel track ~30 deg off course (live 2026-12-19 HOLD->DIR, OMUDI:
+// cur=282.9, trk=252.9, err=30.0, cmd=0 while the FMS xtk kept growing to
+// 8.1 NM).  Use the pure leg course whenever the engine has applied its net.
+inline double StraightLegHomingReferenceMagDeg(const lvnv::LnavResult& l) {
+    return l.xtkSafetyNetActive ? l.baseCourseMagDeg : l.desiredCourseMagDeg;
 }
 
 // The A330 FMS can leave the GPS CDI describing a leg that no longer exists:

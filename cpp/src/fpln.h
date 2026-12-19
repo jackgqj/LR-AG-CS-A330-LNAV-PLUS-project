@@ -46,6 +46,9 @@ struct FplnItem {
     std::string ident;      // waypoint
     std::string utc;
     bool marked = false;    // carried U+0394 / U+2192 (stripped from ident)
+    // U+0394 (delta) only: an OVERFLY fix.  The aircraft must cross it before
+    // turning; procedure-entry/exit arrows also set `marked` but not this.
+    bool overfly = false;
     int course = 0;         // leg
     int dist = 0;
     // RF (constant-radius) leg: the FPLN prints "<RR> ARC   <arcLen>" on the leg
@@ -126,6 +129,19 @@ inline bool IsDigitByte(char c) { return c >= '0' && c <= '9'; }
 // their existing rules.
 inline bool IsVerticalProfilePseudoWaypoint(const std::string& ident) {
     return ident == "(T/C)" || ident == "(T/D)" || ident == "(DECEL)";
+}
+
+// Parenthesized rows such as (LIM), (SPD), (INTC) or (500) are annotations /
+// program placeholders, never a lateral fix.  They remain in `items` because
+// vertical constraints are read from them (or because callers already filter
+// them), but they must not become the fix of a following HOLD row.  The route
+// builder's IsPlaceholderRow and the guidance engine's placeholderIdent agree
+// with this test.  Live 2026-12-19 1.0.4 HSH: after HOLD AT HSH the page read
+// `HSH / (SPD) / (LIM) 0626 250/10000 / C014 TRK187 27 / HOLD R ...`; taking
+// the row "directly above" the HOLD made the hold fix `(LIM)`, so no active-fix
+// comparison with HSH ever matched and the plugin kept flying its own route.
+inline bool IsPlaceholderPseudoWaypoint(const std::string& ident) {
+    return ident.size() >= 3 && ident.front() == '(' && ident.back() == ')';
 }
 
 // Three digits, then any non-digits, then the distance digits.  Mirrors the Lua
@@ -409,8 +425,9 @@ inline FplnPage ParseFpln(const CduRows& rows) {
             mergeNextLeg = !page.items.empty() && page.items.back().leg;
             continue;
         }
-        // HOLD pseudo-row ("HOLD R  0733 ..."): the hold fix is the waypoint row
-        // directly above it.  Not a waypoint, not a leg.
+        // HOLD pseudo-row ("HOLD R  0733 ..."): the hold fix is the most recent
+        // real waypoint row above it.  Parenthesized annotations such as (LIM)
+        // sitting between the fix and the hold row must not replace it.
         if (wid.compare(0, 4, "HOLD") == 0) {
             mergeNextLeg = false;
             if (!lastWpt.empty()) {
@@ -466,6 +483,7 @@ inline FplnPage ParseFpln(const CduRows& rows) {
         const std::size_t inc = item.ident.find(kInc);
         item.marked = arrow != std::string::npos || arrowL != std::string::npos ||
                       delta != std::string::npos || inc != std::string::npos;
+        item.overfly = delta != std::string::npos;
         if (arrow != std::string::npos) item.ident.erase(arrow, kArrow.size());
         // The left arrow marks the other end of the same procedure/airway
         // segment (live: "LS803←", "LS608←"); without stripping it the ident
@@ -473,12 +491,45 @@ inline FplnPage ParseFpln(const CduRows& rows) {
         if (arrowL != std::string::npos) item.ident.erase(arrowL, kArrowL.size());
         if (delta != std::string::npos) item.ident.erase(delta, kDelta.size());
         if (inc != std::string::npos) item.ident.erase(inc, kInc.size());
-        lastWpt = item.ident;
+        if (!detail::IsPlaceholderPseudoWaypoint(item.ident)) {
+            lastWpt = item.ident;
+        }
         mergeNextLeg = false;
         page.items.push_back(item);
     }
 
     return page;
+}
+
+// Stable identity of a parsed FPLN page for scan bookkeeping.  The CDU
+// continuously rewrites the active leg's BRG/TRK prediction and its rounded
+// distance while the aircraft moves through a turn, so neither the raw CDU
+// text nor the leg course/dist columns are a page identity.  During the
+// 2026-12-19 ZSPD RWY34L departure the BRG changed on every 0.3 s page read;
+// the scan thought every press of Page Down produced a new page, collected the
+// same FPLN page six times and committed 48 rows instead of 8 (a duplicated
+// route with a phantom next leg back to the runway).  Compare only the stable
+// structure here: waypoint identifiers, the pattern of legs and holds.  Callers
+// that also need the HOLD armed flag for content-edit detection append it
+// separately.
+inline std::string FplnPageIdentity(const CduRows& rows) {
+    const FplnPage p = ParseFpln(rows);
+    std::string s;
+    for (const FplnItem& it : p.items) {
+        if (it.leg) {
+            s += it.arc ? 'A' : 'L';
+        } else {
+            s += 'W';
+            s += it.ident;
+        }
+        s += '|';
+    }
+    for (const FplnHold& h : p.holds) {
+        s += 'H';
+        s += h.fix;
+        s += '|';
+    }
+    return s;
 }
 
 // Index of the leg row the aircraft is flying: its course matches the FMS
