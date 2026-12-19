@@ -1,4 +1,4 @@
-﻿# A333 NAV+
+﻿# A330 NAV+
 
 [中文](#中文) · [English](#english)
 
