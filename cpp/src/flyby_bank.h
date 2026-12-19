@@ -22,6 +22,58 @@ inline double RollOutHeadingDeg(double bankDeg, double gsKts,
     return 0.5 * omega * std::fabs(bankDeg) / rollRateDegPerSec;
 }
 
+// Roll-out knee for large fly-by corners.  The fixed 8 deg knee is correct at
+// cruise speed, where a 22 deg bank only carries ~5 deg of extra heading while
+// the wings unload.  The same bank at approach speed carries far more:
+// 17.3 deg at 140 kt.  Live 2026-12-19 arrival AA143/AA142/AA141: the aircraft
+// stayed at 22-25 deg of bank until the geometric arc ended and then overshot
+// the outbound course by ~8 deg at 235 kt and up to 28 deg at 140 kt before
+// rolling back.  Size the knee from the heading the bank actually carries
+// during roll-out, with margin for the X-Plane AP roll-out lag.  Shallow turns
+// and invalid data keep the original knee.  The guidance engine clamps the
+// result to half the corner angle exactly as it does for the configured value.
+inline double AdaptiveBigTurnRolloutKneeDeg(double baseKneeDeg,
+                                           double turnBankDeg,
+                                           double totalTurnDeg,
+                                           double gsKts,
+                                           double rollRateDegPerSec = 2.0) {
+    if (!(std::abs(totalTurnDeg) >= 45.0) || !(gsKts > 30.0) ||
+        !(rollRateDegPerSec > 0.1) || !std::isfinite(turnBankDeg) ||
+        std::abs(turnBankDeg) < 0.1) {
+        return baseKneeDeg;
+    }
+    const double carried =
+        RollOutHeadingDeg(turnBankDeg, gsKts, rollRateDegPerSec);
+    if (!(carried > 0.0) || !std::isfinite(carried)) return baseKneeDeg;
+    // 1.5 x the ideal roll-out heading plus 4 deg for the delay between the
+    // command reversal and the wings actually starting to unload.
+    const double needed = 1.5 * carried + 4.0;
+    const double cap = std::max(baseKneeDeg, std::abs(totalTurnDeg) * 0.5);
+    return std::max(baseKneeDeg, std::min(needed, cap));
+}
+
+// Minimum-radius policy for ordinary fly-by corners.  The scheduled bank
+// (22 deg) gives a radius below 1 NM at low approach speeds: 0.71 NM at
+// 140 kt, 0.36 NM at 100 kt.  Clamp the planned fly-by radius to at least
+// minRadiusNm by widening the radius through the engine's radius scale; the
+// engine then derives the arc bank for that radius from v^2/(g*R), so the
+// aircraft flies the wider arc at a correspondingly shallower bank instead of
+// being asked to turn inside 1 NM.  Returns 1.0 where the natural radius is
+// already >= minRadiusNm, and for invalid input.  RF arcs are fixed procedure
+// geometry and do not use this scale.
+inline double FlybyRadiusFactorForMinimumNm(double minRadiusNm, double gsKts,
+                                           double scheduledBankDeg) {
+    if (!(minRadiusNm > 0.0) || !(gsKts > 30.0) ||
+        !std::isfinite(minRadiusNm) || !std::isfinite(gsKts) ||
+        !std::isfinite(scheduledBankDeg)) {
+        return 1.0;
+    }
+    const double naturalRadius =
+        lvnv::turnRadiusNm(gsKts, scheduledBankDeg);
+    if (!(naturalRadius > 0.01) || !std::isfinite(naturalRadius)) return 1.0;
+    return std::max(1.0, minRadiusNm / naturalRadius);
+}
+
 // Straight-leg course-line homing.  xtkRightNm is positive when the aircraft
 // is right of the course line.  The cross-track first establishes an intercept
 // track; only that resulting track error drives bank, so the two corrections

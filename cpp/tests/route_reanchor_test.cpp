@@ -143,6 +143,40 @@ void TestArcSignatureBreaksTie() {
           "a straight leg must not be treated as an RF arc with the same course");
 }
 
+// Live 1.0.7 t=4334.1: after the FMS sequenced AA146→AA145 the fresh FPLN page
+// starts at AA146, which therefore has no inbound leg and cannot be chosen by
+// SelectReanchorWaypoint.  AA145 is now the proper next waypoint with inbound
+// leg AVBO8Y BRG351 21; the existing nextId must be found so the track can
+// advance onto that new leg instead of freezing ACTIVE on AA146 until DIR.
+void TestFreshBookAtOldFixFindsNextActiveLeg() {
+    struct Row {
+        bool leg = false;
+        std::string ident;
+        int course = 0;
+    };
+    const std::vector<Row> rows = {
+        {false, "AA146", 0},
+        {true, "", 351},   // AVBO8Y BRG351° 21
+        {false, "AA145", 0},
+        {true, "", 351},   // AVBO8Y 14
+        {false, "AA144", 0},
+        {false, "(LIM)", 0},
+        {true, "", 1},
+        {false, "AA143", 0},
+    };
+    int lr = -1, w = -1, course = 0;
+    Check(a333::FindInboundLegForWaypoint(rows, "AA146", lr, w, course) == false,
+          "the old active fix AA146 is now the first row and has no inbound leg");
+    Check(a333::FindInboundLegForWaypoint(rows, "AA145", lr, w, course),
+          "the tracked next fix AA145 must be found with its new inbound leg");
+    Check(lr == 1 && w == 2 && course == 351,
+          "AA145 must map to the new book's row2/inbound-leg1/course351");
+    Check(!a333::FindInboundLegForWaypoint(rows, "NOT_THERE", lr, w, course),
+          "an absent next fix must not produce a reattach");
+    Check(!a333::FindInboundLegForWaypoint(rows, "", lr, w, course),
+          "an empty next fix must not produce a reattach");
+}
+
 } // namespace
 
 int main() {
@@ -155,6 +189,7 @@ int main() {
     TestRepeatedCommitsAreStable();
     TestCourseWraparound();
     TestArcSignatureBreaksTie();
+    TestFreshBookAtOldFixFindsNextActiveLeg();
     if (failures != 0) {
         std::fprintf(stderr, "%d route re-anchor test(s) failed\n", failures);
         return 1;

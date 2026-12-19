@@ -1141,11 +1141,50 @@ bool AdvanceTrack(const FplnBook& b, const AircraftState& st) {
     return true;
 }
 
+// A scan taken just after the FMS sequences to the next fix starts the new
+// FPLN page at the OLD active fix: e.g. AA146 (first row) / AVBO8Y BRG351 21 /
+// AA145 / ...  The old fix is still present but no longer has an inbound leg,
+// so ReanchorTrack finds no candidate for it.  The track was not lost: we
+// already hold the next fix that the FMS selected.  If that fix exists as a
+// proper waypoint in the fresh book and the live CDI distance/course agree
+// with it, advance onto its leg using the new book's row numbers instead of
+// invalidating the track and relying on InitTrack.
+// Live 2026-12-19: at t=4333.7 the FMS sequenced AA146→AA145 mid-corner; the
+// scan at t=4334.1 replaced rows16 with rows8 [AA146, leg, AA145, ...].
+// Reanchor had no candidate for AA146 (it is row0 with no inbound leg), track
+// was lost during the corner hold, and after the arc ended at t=4361 the route
+// stayed invalid ("route hold (FMS course stuck) id=AA146") until the pilot
+// pressed DIR AA145 at t=4391.6.  ACTIVE never changed to AA145 by itself.
+bool AdvanceToFreshBookNext(const FplnBook& b, const AircraftState& st,
+                            const CdiInput& cdi) {
+    if (!g_track.valid || g_track.nextId.empty()) return false;
+    int nl = -1;
+    int nw = -1;
+    int nextCourse = 0;
+    if (!a333::FindInboundLegForWaypoint(b.rows, g_track.nextId, nl, nw,
+                                         nextCourse) ||
+        !cdi.valid) {
+        return false;
+    }
+    const double dNext =
+        distanceNm(st.lat, st.lon, g_track.nextLat, g_track.nextLon);
+    const double distTol = std::max(3.0, 0.25 * cdi.distanceNm);
+    if (std::abs(dNext - cdi.distanceNm) > distTol) return false;
+    if (std::abs(TurnDelta(static_cast<double>(nextCourse),
+                           cdi.courseMagDeg)) > 12.0) {
+        return false;
+    }
+    g_track.nextLegRow = nl;
+    g_track.nextWptRow = nw;
+    return AdvanceTrack(b, st);
+}
+
 // Re-anchor an existing track on a freshly scanned book without confusing two
 // occurrences of the same identifier.  A merged book can contain the previous
 // circuit as well as the current one: taking the first CZH here moved the live
 // 119-degree leg back to the old 179-degree CZH -> UU901 leg (2026-12-13 t=786).
-void ReanchorTrack(const FplnBook& b, const AircraftState& st) {
+void ReanchorTrack(const FplnBook& b, const AircraftState& st,
+                   const CdiInput& cdi) {
     if (!g_track.valid || g_track.bookGen == g_bookGen) return;
 
     std::vector<RouteReanchorCandidate> candidates;
@@ -1187,6 +1226,9 @@ void ReanchorTrack(const FplnBook& b, const AircraftState& st) {
     previous.arcRadiusNm = g_track.arcRadiusNm;
     const int w = SelectReanchorWaypoint(candidates, previous);
     if (w < 0) {
+        // FMS sequenced during a corner and the refreshed page now starts at
+        // the old fix (no inbound leg): continue onto the new active fix.
+        if (AdvanceToFreshBookNext(b, st, cdi)) return;
         // Do not substitute an unrelated leg with a similar course.  The next
         // update rebuilds from the CDI through the established InitTrack gates.
         g_track.valid = false;
@@ -1226,7 +1268,7 @@ void ReanchorTrack(const FplnBook& b, const AircraftState& st) {
 }
 
 void UpdateTrack(const FplnBook& b, const AircraftState& st, const CdiInput& cdi) {
-    ReanchorTrack(b, st);
+    ReanchorTrack(b, st, cdi);
     if (!g_track.valid) return;
     const double distToFix =
         distanceNm(st.lat, st.lon, g_track.fixLat, g_track.fixLon);
@@ -2136,6 +2178,10 @@ constexpr double kArcInsideErrNm = -0.10;
 // 25 deg of bank was gone 12 s after the command dropped to zero (~2 deg/s),
 // slower than the 3 deg/s FD slew, which is what the overshoot came from.
 constexpr double kRollOutRateDegPerSec = 2.0;
+// Ordinary fly-by corners never plan a radius tighter than this.  At approach
+// speed the scheduled 22 deg bank would give 0.71 NM at 140 kt and less at
+// lower speed; the radius scale below widens those arcs to the 1 NM floor.
+constexpr double kMinFlybyTurnRadiusNm = 1.0;
 
 // RF bank law, ported from the 757 ComputeBankTarget (plugin.cpp): the rotated
 // target already carries the radial capture drive, so the trim clamp is wider
@@ -2832,7 +2878,16 @@ void UpdateLnav(double dt) {
                  arcEnded ? "arc-ended"
                           : onOutbound ? "on-outbound"
                                        : timeout ? "timeout" : "resequenced");
+            const std::string heldFix = g_hold.activeIdent;
             g_hold.valid = false;
+            // Belt and braces for the FMS sequence during a corner: if a fresh
+            // book did not already re-anchor us (e.g. it arrived one frame
+            // later), advance from the old fix to the tracked next fix now that
+            // the corner no longer owns the route.  The helper re-checks the
+            // live CDI distance/course before touching the track.
+            if (g_track.valid && g_track.fixId == heldFix) {
+                AdvanceToFreshBookNext(g_book, st, cdi);
+            }
         }
     }
     // NOTE: the FRESH route is deliberately not required to be valid here.
@@ -2999,7 +3054,23 @@ void UpdateLnav(double dt) {
     // 引擎——否则飞机在起点之前就跟着插件的书本几何偏出去了。
     CdiInput engineCdi = cdi;
     if (offsetOn) engineCdi.valid = false;
+    // Enforce the 1 NM minimum fly-by turn radius before the engine builds its
+    // planned corner: scale the radius, not the bank directly, so tangent
+    // geometry and the v^2/(g R) arc bank stay mutually consistent.
+    g_cfg.lnavTurnLeadFactor = FlybyRadiusFactorForMinimumNm(
+        kMinFlybyTurnRadiusNm, st.gsKts,
+        flyByBankDeg(g_cfg, st.gsKts));
     LnavResult res = g_guidance.computeLnav(st, route, engineCdi, g_cfg);
+    // A 22-25 deg bank needs much more turn-out distance at arrival speed than
+    // at cruise.  Feed the next frame's guidance a knee derived from the
+    // current turn's bank and groundspeed so roll-out starts while there is
+    // still enough heading left to unload the bank.  Without this, low-speed
+    // STAR corners hit the geometric arc end with full bank and overshot the
+    // outbound course by 8 deg (AA142 at 235 kt) and up to 28 deg (AA141 at
+    // 140 kt).  The helper returns the 8 deg baseline for shallow turns.
+    g_cfg.lnavTurnFdRollOutErrDeg = AdaptiveBigTurnRolloutKneeDeg(
+        8.0, res.turnBankDeg, res.turnArcTotalDeg, st.gsKts,
+        kRollOutRateDegPerSec);
     if (!res.active) {
         ReleaseLnav();
         g_stat.haveResult = false;
@@ -3111,6 +3182,11 @@ void LnavConfigure() {
     // a separate module and must not be activated from the lateral config.
     g_cfg.enableVnav = false;
     g_cfg.lnavTurnMode = 1.0;
+    g_cfg.lnavTurnLeadFactor = 1.0;
+    // Baseline for high-speed corners; UpdateLnav raises this each frame for
+    // the larger heading carry of a banked low-speed turn (see
+    // AdaptiveBigTurnRolloutKneeDeg in flyby_bank.h).
+    g_cfg.lnavTurnFdRollOutErrDeg = 8.0;
     g_cfg.lnavTurnLatch = true;
     g_cfg.lnavCdiConvergeEnable = 0.0;
     g_cfg.lnavTurnBankDeg = 22.0;
@@ -3211,7 +3287,7 @@ void LnavCommitPages(const std::map<int, CduRows>& scanPages) {
             g_track.valid && g_track.nextLegRow < 0 && g_track.nextWptRow < 0;
         const RouteBookMergePlan plan =
             PlanRouteBookMerge(prevBook.rows, g_book.rows, g_track.fixId,
-                               stalledAtTail);
+                               stalledAtTail, g_track.wptRow);
         // Merge instead of choose: a capture that reaches the old book's tail
         // extends the route downstream (live 2026-12-13: the kept 45-row book
         // ended at LS610, the LS610->LS420 pages were rejected as "active

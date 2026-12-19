@@ -103,4 +103,36 @@ inline int SelectReanchorWaypoint(
     return bestRow;
 }
 
+// After the FMS sequences to the next fix, a fresh FPLN page may start at the
+// old active fix: [old fix][inbound leg to next][next fix]...  The old fix has
+// no inbound leg any more so SelectReanchorWaypoint has no candidate for it.
+// Find the already-known next ident as a proper waypoint with an inbound leg,
+// so the caller can advance onto that new active leg using the new row numbers.
+// Templated on the row type so host tests can use a tiny struct and the plugin
+// can pass BookRow directly.
+template <typename Row>
+inline bool FindInboundLegForWaypoint(const std::vector<Row>& rows,
+                                      const std::string& ident, int& legRow,
+                                      int& wptRow, int& course) {
+    legRow = -1;
+    wptRow = -1;
+    course = 0;
+    if (ident.empty()) return false;
+    for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
+        if (rows[static_cast<std::size_t>(i)].leg ||
+            rows[static_cast<std::size_t>(i)].ident != ident) {
+            continue;
+        }
+        for (int j = i - 1; j >= 0; --j) {
+            if (rows[static_cast<std::size_t>(j)].leg) {
+                legRow = j;
+                wptRow = i;
+                course = rows[static_cast<std::size_t>(j)].course;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace a333

@@ -110,7 +110,8 @@ template <typename Row>
 RouteBookMergePlan PlanRouteBookMerge(const std::vector<Row>& oldRows,
                                       const std::vector<Row>& newRows,
                                       const std::string& activeFix,
-                                      bool trackStalledAtTail = false) {
+                                      bool trackStalledAtTail = false,
+                                      int trackedActiveWptRow = -1) {
     RouteBookMergePlan plan;
     if (RouteBookHasDir(newRows)) return plan;
 
@@ -140,6 +141,42 @@ RouteBookMergePlan PlanRouteBookMerge(const std::vector<Row>& oldRows,
         plan.oldCut = FindLastRouteWaypoint(oldRows, oldLast);
         plan.newCut = oldLastInNew;
         return plan;
+    }
+
+    // FMS sequencing during a fly-by turn: the next scan starts its page with
+    // the fix we are still tracking as active.  In that copy the active fix is
+    // row 0 and has no inbound leg, so accepting it as-is makes ReanchorTrack
+    // lose the live leg (live 2026-12-19 AA146: BK use new book rows8 old16,
+    // then no track event and ACTIVE stayed on AA146 until DIR).
+    //
+    // Never let a refresh erase the tracked leg.  Keep the old rows through
+    // the exact tracked occurrence (its inbound leg, course and row number
+    // stay identical, so ReanchorTrack finds the same physical corner) and
+    // append the fresh capture from its first leg onward.  This is prevention,
+    // not recovery: g_track.valid and its leg data never get dropped, and the
+    // ordinary passed-fix AdvanceTrack then sequences normally after the arc.
+    // The tracked row index is supplied only by the production caller; the
+    // ident-only planner tests keep their historical behaviour unless they
+    // opt in by passing it.
+    if (trackedActiveWptRow >= 0 &&
+        trackedActiveWptRow < static_cast<int>(oldRows.size()) &&
+        !oldRows[static_cast<size_t>(trackedActiveWptRow)].leg &&
+        oldRows[static_cast<size_t>(trackedActiveWptRow)].ident == activeFix &&
+        newRows.size() >= 2 && !newRows[0].leg &&
+        newRows[0].ident == activeFix && newRows[1].leg) {
+        int oldLeg = -1;
+        for (int j = trackedActiveWptRow - 1; j >= 0; --j) {
+            if (oldRows[static_cast<size_t>(j)].leg) {
+                oldLeg = j;
+                break;
+            }
+        }
+        if (oldLeg >= 0) {
+            plan.action = RouteBookMergeAction::Extend;
+            plan.oldCut = trackedActiveWptRow + 1;
+            plan.newCut = 1;   // newRows[0] is the old active fix already kept
+            return plan;
+        }
     }
 
     if (!subset && oldLastInNew >= 0) {

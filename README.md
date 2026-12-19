@@ -17,7 +17,7 @@
 - 航段跟踪、DIR、HOLD 交接、RF 弧段。
 - 日志：`<X-Plane>/Output/A333NavPlus.log`。
 
-当前版本：`1.0.7-cpp`。
+当前版本：`1.0.11-cpp`。
 
 ### 使用方式
 
@@ -100,7 +100,7 @@ A native XPLM plugin for the **Calibra / AG / LR A330-200** in X-Plane 12, provi
 - Leg tracking, DIR, HOLD handover, RF arcs.
 - Log: `<X-Plane>/Output/A333NavPlus.log`.
 
-Current version: `1.0.7-cpp`.
+Current version: `1.0.11-cpp`.
 
 ### Usage
 

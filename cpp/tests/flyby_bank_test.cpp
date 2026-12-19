@@ -105,6 +105,74 @@ void TestLargeTurnsUseLegacyLaw() {
          7.25, 1.0e-9, "missing turn angle must select the legacy law");
 }
 
+// Arrival turns at low speed must start unloading the bank much earlier than
+// the fixed 8 deg knee.  Live 2026-12-19: 90 deg STAR corners at AA143/AA142/
+// AA141 were flown with a 22 deg commanded bank (actual up to 25 deg) and the
+// track sailed 8 deg past course at 235 kt and up to 28 deg at 140 kt because
+// full bank was still commanded when the geometric arc ended.
+void TestAdaptiveBigTurnRolloutKnee() {
+    const double base = 8.0;
+    const double low = a333::AdaptiveBigTurnRolloutKneeDeg(
+        base, 22.0, 90.0, 140.0, 2.0);
+    const double mid = a333::AdaptiveBigTurnRolloutKneeDeg(
+        base, 22.0, 90.0, 235.0, 2.0);
+    const double high = a333::AdaptiveBigTurnRolloutKneeDeg(
+        base, 22.0, 90.0, 480.0, 2.0);
+    Check(low > 25.0 && low < 35.0,
+          "140 kt 22 deg bank must look ~30 deg ahead to unload before course");
+    Check(mid > low - 15.0 && mid > base && mid < low,
+          "235 kt arrival turn needs an intermediate roll-out knee");
+    Check(high >= base && high < mid,
+          "high-speed corner keeps a small but sufficient roll-out knee");
+    Near(a333::AdaptiveBigTurnRolloutKneeDeg(base, -22.0, -90.0, 140.0, 2.0),
+         low, 1.0e-9, "left and right turns must size the knee symmetrically");
+    Near(a333::AdaptiveBigTurnRolloutKneeDeg(base, 22.8, 90.0, 140.0, 2.0),
+         std::max(base, 1.5 * a333::RollOutHeadingDeg(22.8, 140.0, 2.0) + 4.0),
+         1.0e-9, "knee must follow the banked-roll-out heading integral");
+    Near(a333::AdaptiveBigTurnRolloutKneeDeg(base, 22.0, 45.0, 140.0, 2.0),
+         22.5, 1.0e-9, "knee must never exceed half the corner angle");
+    Near(a333::AdaptiveBigTurnRolloutKneeDeg(base, 22.0, 30.0, 140.0, 2.0),
+         base, 1.0e-9, "shallow turns stay on the previously tuned knee");
+    Near(a333::AdaptiveBigTurnRolloutKneeDeg(base, 22.0, 90.0, 0.0, 2.0),
+         base, 1.0e-9, "invalid groundspeed must not change the knee");
+    Near(a333::AdaptiveBigTurnRolloutKneeDeg(base, std::numeric_limits<double>::quiet_NaN(),
+                                             90.0, 140.0, 2.0),
+         base, 1.0e-9, "invalid bank must not change the knee");
+}
+
+// User requirement 2026-12-19: ordinary fly-by turns must not plan a radius
+// below 1 NM.  At 140 kt the scheduled 22 deg bank gives only 0.707 NM and at
+// 100 kt only 0.361 NM.  Scaling the radius via the engine's radius factor
+// must lift each to exactly 1 NM and leave faster turns untouched.
+void TestMinimumFlybyTurnRadiusOneNm() {
+    const double bank = 22.0;
+    const double f140 =
+        a333::FlybyRadiusFactorForMinimumNm(1.0, 140.0, bank);
+    Check(f140 > 1.3 && f140 < 1.5,
+          "140 kt 22 deg bank is naturally below 1 NM and must be scaled out");
+    Near(lvnv::turnRadiusNm(140.0, bank) * f140, 1.0, 1.0e-9,
+         "140 kt planned radius after the floor must be exactly 1 NM");
+    const double f100 =
+        a333::FlybyRadiusFactorForMinimumNm(1.0, 100.0, bank);
+    Near(lvnv::turnRadiusNm(100.0, bank) * f100, 1.0, 1.0e-9,
+         "100 kt planned radius after the floor must be exactly 1 NM");
+    Check(f100 > f140, "slower flight needs a larger radius scale");
+    const double f235 =
+        a333::FlybyRadiusFactorForMinimumNm(1.0, 235.0, bank);
+    Near(f235, 1.0, 1.0e-12,
+         "a 235 kt turn whose natural radius exceeds 1 NM must be unchanged");
+    Check(lvnv::turnRadiusNm(235.0, bank) > 1.0,
+          "235 kt must already be outside the minimum-radius floor");
+    const double f480 =
+        a333::FlybyRadiusFactorForMinimumNm(1.0, 480.0, bank);
+    Near(f480, 1.0, 1.0e-12, "cruise-speed turn geometry must be unchanged");
+    Near(a333::FlybyRadiusFactorForMinimumNm(0.0, 100.0, bank), 1.0,
+         1.0e-12, "a disabled minimum must leave the radius unchanged");
+    Near(a333::FlybyRadiusFactorForMinimumNm(
+             std::numeric_limits<double>::quiet_NaN(), 100.0, bank),
+         1.0, 1.0e-12, "an invalid minimum must fall back to no scaling");
+}
+
 } // namespace
 
 int main() {
@@ -113,6 +181,8 @@ int main() {
     TestLoggedShallowTurns();
     TestInvalidCdiAndOppositeBankProtection();
     TestLargeTurnsUseLegacyLaw();
+    TestAdaptiveBigTurnRolloutKnee();
+    TestMinimumFlybyTurnRadiusOneNm();
     if (failures != 0) {
         std::fprintf(stderr, "%d fly-by bank test(s) failed\n", failures);
         return 1;

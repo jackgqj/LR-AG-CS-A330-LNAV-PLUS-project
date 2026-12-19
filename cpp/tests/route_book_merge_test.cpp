@@ -326,6 +326,58 @@ void TestTailStallKeepsHealthyTail() {
           "a healthy tail behind the active fix must not be re-spliced");
 }
 
+// Live 1.0.7 t=4334.1: the FMS sequenced AA146->AA145 during the corner.
+// The fresh page now starts with AA146 as row 0 (no inbound leg), while the
+// tracked leg is still AA146 from AVBOX.  Accepting that page as-is loses the
+// live leg in ReanchorTrack.  With the tracked active row supplied, the merge
+// must KEEP the old prefix through the tracked AA146 (inbound leg + row number
+// unchanged) and take the fresh downstream from its first leg onward.
+void TestSequenceRefreshKeepsTrackedActiveInbound() {
+    const std::vector<Row> oldRows = {
+        Wpt("AVBOX"), Leg(), Wpt("AA146"), Leg(), Wpt("AA145"),
+        Leg(),        Wpt("AA144"), Leg(), Wpt("AA143"),
+    };
+    const std::vector<Row> newRows = {
+        Wpt("AA146"), Leg(), Wpt("AA145"), Leg(), Wpt("AA144"),
+        Leg(),        Wpt("AA143"),
+    };
+    // Without the tracked-row context this is just a partial tail capture;
+    // the planner cannot tell that AA146 is the live leg rather than history.
+    const RouteBookMergePlan withoutTrack =
+        PlanRouteBookMerge(oldRows, newRows, "AA146");
+    Check(withoutTrack.action == RouteBookMergeAction::KeepOld,
+          "without the tracked active row the scan remains a partial tail capture");
+
+    const int trackedRow = 2;
+    const RouteBookMergePlan plan =
+        PlanRouteBookMerge(oldRows, newRows, "AA146", false, trackedRow);
+    Check(plan.action == RouteBookMergeAction::Extend,
+          "a page starting at the tracked active fix must keep the old active prefix");
+    Check(plan.oldCut == trackedRow + 1 && plan.newCut == 1,
+          "merge must cut after the tracked AA146 and skip the duplicate first new row");
+    const std::vector<Row> merged =
+        ApplyRouteBookMerge(oldRows, newRows, plan);
+    Check(merged.size() == 9,
+          "old prefix through AA146 plus fresh downstream must produce nine rows");
+    Check(merged[1].leg && merged[2].ident == "AA146" &&
+              FindRouteWaypoint(merged, "AA146") == trackedRow,
+          "AA146 must remain the active waypoint at its old row with inbound leg intact");
+    Check(NextFix(merged, "AA146") == "AA145" &&
+              NextFix(merged, "AA145") == "AA144" &&
+              NextFix(merged, "AA144") == "AA143",
+          "the retained active context must join the fresh downstream without losing a fix");
+    int aa146Count = 0;
+    for (const Row& row : merged) {
+        if (!row.leg && row.ident == "AA146") ++aa146Count;
+    }
+    Check(aa146Count == 1, "the refresh merge must not duplicate AA146");
+
+    const RouteBookMergePlan wrongRow =
+        PlanRouteBookMerge(oldRows, newRows, "AA146", false, 1);
+    Check(wrongRow.action == RouteBookMergeAction::KeepOld,
+          "a tracked row that is a leg (not the active fix) must not enter this merge");
+}
+
 } // namespace
 
 int main() {
@@ -339,6 +391,7 @@ int main() {
     TestDirStillReplacesBook();
     TestTailStallSplicesFreshCapture();
     TestTailStallKeepsHealthyTail();
+    TestSequenceRefreshKeepsTrackedActiveInbound();
     if (failures != 0) {
         std::fprintf(stderr, "%d route book merge test(s) failed\n", failures);
         return 1;
