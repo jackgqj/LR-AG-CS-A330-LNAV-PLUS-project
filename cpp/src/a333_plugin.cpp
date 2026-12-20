@@ -1,4 +1,4 @@
-//*************************************************************************************--
+﻿//*************************************************************************************--
 //* A330 NAV+ for the Calibra/AG/LR A330-200 -- native XPLM plugin
 //*
 //* Reuses the 757LVNAVPlus guidance engine (lvnv::Guidance) unchanged and keeps
@@ -50,7 +50,7 @@ namespace {
 using namespace lvnv;
 using namespace a333;
 
-constexpr const char* kBuild = "1.0.11-cpp";
+constexpr const char* kBuild = "1.0.12-cpp";
 constexpr const char* kLogName = "A333NavPlus.log";
 
 //*************************************************************************************--

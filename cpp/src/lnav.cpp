@@ -832,6 +832,36 @@ void PlaceTrackNext(const FplnBook& b, const AircraftState& st, RouteTrack& t) {
     if (t.nextWptRow < 0) t.nextLegRow = -1;
 }
 
+// Keep the cached geometry of the next waypoint tied to the navigation
+// database, not to a page-predicted leg.  On an active FPLN leg the FMS rewrites
+// the BRG/dist line continuously (and drops the course on the following
+// dist-only row); those live-prediction rows are not route geometry.  A stale
+// or projected nextLat makes the turn-anticipation and AdvanceTrack believe a
+// waypoint is one mile away: live 2026-12-20, active UU614 on final approach,
+// g_track.nextLat was ~1 NM from UU615 while the true UU614 was 8.1 NM ahead;
+// track advance logged len=1.0 and immediately turned the aircraft right.
+// Refreshing by identifier from the nav index keeps the next-fix position
+// authoritative on every update; the book rows still supply sequencing.
+void RefreshTrackNextFromNav() {
+    if (!g_track.valid || g_track.nextId.empty()) return;
+    std::vector<std::string> one(1, g_track.nextId);
+    std::vector<NavFix> out;
+    g_nav.resolve(one, g_track.fixLat, g_track.fixLon, out);
+    if (out.empty() || !out[0].valid) return;
+    if (!std::isfinite(out[0].lat) || !std::isfinite(out[0].lon)) return;
+    const double navDist =
+        distanceNm(g_track.fixLat, g_track.fixLon, out[0].lat, out[0].lon);
+    if (!(navDist > 0.05) || !(navDist < 500.0)) return;
+    const double cachedDist =
+        distanceNm(g_track.fixLat, g_track.fixLon, g_track.nextLat, g_track.nextLon);
+    g_track.nextLat = out[0].lat;
+    g_track.nextLon = out[0].lon;
+    if (!(std::abs(navDist - cachedDist) <= 0.05)) {
+        Logf("E,t=%.1f,track next nav refresh fix=%s nav=%.2f cached=%.2f",
+             g_clock, g_track.nextId.c_str(), navDist, cachedDist);
+    }
+}
+
 bool InitTrack(const FplnBook& b, const AircraftState& st, const CdiInput& cdi) {
     // Pick the active leg by COURSE AND navdata distance.  A course-only match
     // (the old FindActiveLegRow) picked a leg 400 NM away on the same 270 deg
@@ -1270,6 +1300,7 @@ void ReanchorTrack(const FplnBook& b, const AircraftState& st,
 void UpdateTrack(const FplnBook& b, const AircraftState& st, const CdiInput& cdi) {
     ReanchorTrack(b, st, cdi);
     if (!g_track.valid) return;
+    RefreshTrackNextFromNav();
     const double distToFix =
         distanceNm(st.lat, st.lon, g_track.fixLat, g_track.fixLon);
     const double along = alongTrackNm(st.lat, st.lon, g_track.startLat,
