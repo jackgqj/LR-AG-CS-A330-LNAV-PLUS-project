@@ -1,6 +1,6 @@
 // A330 RF bank control and end-of-arc bridge.
-// Kept separate from the 757 guidance engine so the A330 control law can be
-// regression-tested on the host without X-Plane or any 757 source changes.
+// Kept in an independent header so the A330 control law can be
+// regression-tested on the host without X-Plane.
 #pragma once
 
 #include <algorithm>

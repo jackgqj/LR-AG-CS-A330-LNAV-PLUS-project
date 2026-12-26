@@ -1,4 +1,4 @@
-// vnav_core.h -- host-testable vertical guidance runtime for A333 NAV+.
+// vnav_core.h -- host-testable vertical guidance runtime for A330 NAV+.
 //
 // No XPLM calls belong here.  vnav.cpp only translates datarefs to/from this
 // runtime, so the exact engagement, release and absolute-pitch slew logic can
@@ -109,7 +109,7 @@ private:
         } else if (dtSec > 1.0e-4) {
             const double raw = (state.vsFpm - lastVsFpm_) / dtSec;
             if (std::isfinite(raw)) {
-                // Same 0.85/0.15 low-pass used by the 757 flight loop.
+                // 0.85/0.15 low-pass for vertical-speed acceleration.
                 vsAccelFpmPerSec_ = 0.85 * vsAccelFpmPerSec_ + 0.15 * raw;
             }
             lastVsFpm_ = state.vsFpm;

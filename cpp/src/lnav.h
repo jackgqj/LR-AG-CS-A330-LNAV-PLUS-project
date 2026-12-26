@@ -1,4 +1,4 @@
-// lnav.h -- lateral guidance API (A333 NAV+).
+﻿// lnav.h -- lateral guidance API (A330 NAV+).
 //
 // The plugin shell feeds the scanned CDU pages and the menu state in and only
 // reads snapshots out; the vertical axis is a separate module (vnav.h).  This

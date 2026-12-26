@@ -1,4 +1,4 @@
-# A333 NAV+ log analyzer
+﻿# A330 NAV+ log analyzer
 # Summarises turn episodes and VNAV state from Output\A333NavPlus.log.
 # Usage: .\tools\analyze.ps1 [-Log <path>] [-MinBank 5]
 

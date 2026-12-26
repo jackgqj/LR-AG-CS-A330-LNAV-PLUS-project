@@ -1,4 +1,4 @@
-// Airbus OFFSET page reader for A333 NAV+.
+﻿// Airbus OFFSET page reader for A330 NAV+.
 //
 // The pilot opens the OFFSET page on the LEFT CDU (FMS1).  This module only
 // READS the 16 text lines of that page - it must never press a key.  The page

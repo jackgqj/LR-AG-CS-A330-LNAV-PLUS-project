@@ -26,8 +26,8 @@ if(NOT EXISTS "${XPLANE_SDK_DIR}/CHeaders/XPLM/XPLMPlugin.h")
         "Configure with -DXPLANE_SDK_DIR=<path to xpsdk>.")
 endif()
 
-# A333 owns a local snapshot of the 757 guidance engine.  Keep aircraft-specific
-# VNAV fixes here instead of modifying the shared 757 project; the imported
+# A333 owns a local snapshot of the guidance engine.  Keep aircraft-specific
+# VNAV fixes here instead of modifying an external project; the imported
 # revision and local deltas are recorded in HANDOFF.md.
 set(LVNV_GUIDANCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/lvnv"
     CACHE PATH "A333 guidance sources (guidance.cpp, bank_controller.cpp)")

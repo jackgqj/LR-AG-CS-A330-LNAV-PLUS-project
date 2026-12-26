@@ -1,4 +1,4 @@
-// Airbus MCDU FPLN page parser for A333 NAV+.
+﻿// Airbus MCDU FPLN page parser for A330 NAV+.
 //
 //   <ident>[->]  <UTC>  <SPD/ALT>  <ALT>           waypoint, left aligned
 //    <procedure|airway>  BRG|TRK  <deg>  <dist>     leg, indented one space

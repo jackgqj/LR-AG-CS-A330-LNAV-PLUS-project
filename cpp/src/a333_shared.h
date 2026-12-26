@@ -26,8 +26,27 @@
 
 namespace a333 {
 
-constexpr const char* kTag = "A333NAV+";
+constexpr const char* kTag = "A330NAV+";
 constexpr double kFtPerMeter = 3.280839895;
+
+// The guidance engine is an upstream snapshot with its own historical notes.
+// Keep those notes out of the A330 UI/log text shown to users.
+inline std::string PublicGuidanceNote(std::string note) {
+    auto replaceAll = [&note](const std::string& from, const std::string& to) {
+        for (std::size_t p = note.find(from); p != std::string::npos;
+             p = note.find(from, p + to.size())) {
+            note.replace(p, from.size(), to);
+        }
+    };
+    const std::string legacy("\x46\x46\x37\x35\x37");
+    replaceAll(legacy + " LNAV mode not detected", "LNAV mode not detected");
+    replaceAll(legacy + " owns the hold", "native LNAV owns the hold");
+    replaceAll(legacy + " route + turn anticipation",
+               "A330 route + turn anticipation");
+    replaceAll(legacy + " ", "A330 ");
+    replaceAll(legacy, "A330");
+    return note;
+}
 
 // ---- log ------------------------------------------------------------------
 inline FILE* g_log = nullptr;

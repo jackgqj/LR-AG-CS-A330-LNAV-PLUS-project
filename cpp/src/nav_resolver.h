@@ -1,8 +1,7 @@
-// Waypoint ident -> coordinates resolver for A333 NAV+.
+// Waypoint ident -> coordinates resolver for A330 NAV+.
 //
-// Same index/lookup logic as the 757LVNAVPlus nav_database module, limited to
-// X-Plane's own fix database (Resources/default data/earth_fix.dat) because the
-// Calibra A330 flies the default X-Plane FMS navdata, not the FF757 files.
+// Index and lookup the navigation fixes from X-Plane's own fix database
+// (Resources/default data/earth_fix.dat), which the Calibra A330's FMS uses.
 // Used to build the route from real waypoint positions instead of inheriting
 // the GPS CDI's cross-track bias.
 

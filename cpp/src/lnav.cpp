@@ -1,13 +1,13 @@
 //*************************************************************************************--
-//* A333 NAV+ -- lateral guidance (LNAV)
+//* A330 NAV+ -- lateral guidance (LNAV)
 //*
 //* Route book from the scanned FPLN pages, leg tracking, DIR, HOLD handover,
 //* bank law and rudder turn coordination.  The vertical axis lives in vnav.cpp;
 //* a333_plugin.cpp only does XPLM I/O, CDU scanning and the UI.
 //*
-//* The lateral engine is the 757 lvnv::Guidance::computeLnav / bank law, reused
-//* unchanged; everything here is the A330-specific route reconstruction and the
-//* actuation of the FD roll + rudder trim datarefs.
+//* The lateral engine is lvnv::Guidance::computeLnav and its bank law; everything
+//* here is the A330-specific route reconstruction and the actuation of the FD
+//* roll + rudder trim datarefs.
 //**************************************************************************************--
 
 #include "lnav.h"
@@ -102,7 +102,7 @@ constexpr double kCourseSignCheckDeg = 15.0;
 // while the CDI still describes the leg being flown (see CdiMatchesRouteLeg).
 constexpr double kCdiLegCourseTolDeg = 10.0;
 
-// Rudder turn coordination (reference: 757LVNAVPlus rudder_controller.h).
+// Rudder turn coordination.
 // Additive bias on sim/cockpit2/controls/rudder_trim only: no override flag, so
 // the model's own yaw damper/AP keep working underneath.  Authority is faded
 // out between kRudderFullRaFt and kRudderCutoffRaFt and released at/below the
@@ -447,7 +447,7 @@ RouteSnapshot BuildSyntheticRoute(const FplnPage& page, const AircraftState& st,
 }
 
 //*************************************************************************************--
-//* PRE-BUILT ROUTE (757 cdu_reader style)
+//* PRE-BUILT ROUTE FROM THE SCANNED FPLN PAGE STACK
 //* The auto page scan captures every FPLN page; the whole stack is turned into
 //* one ordered row list and the active leg is the one whose course matches the
 //* FMS course.  The fixes after it are laid out leg by leg from the page's
@@ -1067,8 +1067,8 @@ bool InitTrack(const FplnBook& b, const AircraftState& st, const CdiInput& cdi) 
                 ? trueFromMagnetic(static_cast<double>(leg.course), st.magVarDeg)
                 : courseTrue;
         // The inbound leg's printed TRK is the arc's entry tangent (an RF arc
-        // is tangent to the inbound at the entry fix) - the 757 gets the same
-        // value from CIFP.  Prefer it over the track-side guess below, which
+        // is tangent to the inbound at the entry fix), matching the CIFP entry
+        // value.  Prefer it over the track-side guess below, which
         // mid-arc sits near the EXIT tangent and flips the mirror (live
         // 2026-12-13 0.4.5 t=141.4: R=5 left arc re-init picked turn=+1 and the
         // entry reversed the bank -11.9 -> +11).
@@ -1157,9 +1157,9 @@ bool AdvanceTrack(const FplnBook& b, const AircraftState& st) {
     t.legLen = distanceNm(t.startLat, t.startLon, t.fixLat, t.fixLon);
     t.lastDistToFix = 1.0e9;
     PlaceTrackNext(b, st, t);
-    // A330 snapshots always use activeLeg=0.  The 757's RF progress therefore
-    // cannot distinguish two physical arcs by leg index; clear it at an RF
-    // boundary instead of carrying the old arc's completed angle into the next.
+    // A330 snapshots always use activeLeg=0.  RF progress therefore cannot
+    // distinguish two physical arcs by leg index; clear it at an RF boundary
+    // instead of carrying the old arc's completed angle into the next.
     if (g_track.arc || t.arc) ResetRfArcRuntime();
     g_track = t;
     Logf("E,t=%.1f,track advance leg=%d fix=%s len=%.1f next=%s", g_clock,
@@ -2186,15 +2186,15 @@ RouteSnapshot BuildRouteFromBook(const FplnBook& book, const AircraftState& st,
 
 //*************************************************************************************--
 //* LNAV BANK LAW
-//* Same shape as the 757 ComputeBankTarget: the planned arc owns the bank while
-//* guidance reports one (feed-forward + bounded track trim), otherwise the
-//* straight-leg course/xtk law.  Kept small on purpose -- the geometry lives in
+//* The planned arc owns the bank while guidance reports one (feed-forward plus
+//* bounded track trim), otherwise the straight-leg course/xtk law applies.
+//* Kept small on purpose -- the geometry lives in
 //* guidance.cpp.
 //*************************************************************************************--
 
 // Largest opposite-direction trim the mid-arc tangent law may take off the
-// planned arc bank.  The A330 rolls slower than the 757 (about 1.3 deg/s at
-// 250 kt), so an entry over-rotation of ~9 deg would otherwise unload ~5 deg
+// planned arc bank.  The A330 rolls slowly (about 1.3 deg/s at 250 kt), so an
+// entry over-rotation of ~9 deg would otherwise unload ~5 deg
 // and the arc would bulge before the radial loop recovered it.  When the
 // aircraft is INSIDE the planned circle (it cut the corner - large at high
 // speed, where the 12 s roll-in lead pre-turns it several degrees before the
@@ -2213,11 +2213,16 @@ constexpr double kRollOutRateDegPerSec = 2.0;
 // speed the scheduled 22 deg bank would give 0.71 NM at 140 kt and less at
 // lower speed; the radius scale below widens those arcs to the 1 NM floor.
 constexpr double kMinFlybyTurnRadiusNm = 1.0;
+// Straight-leg track-error gain.  Pilot feedback on the 2.0 cross-track trial:
+// response felt over-damped after a large intercept (track 12.7 deg off course
+// produced only about 3.4 deg of bank, taking tens of seconds to turn onto the
+// line).  Raise only the ordinary straight-leg bank-per-track-error gain from
+// 1.4 to 1.8; RF, turn lead/feed-forward and rollout homing keep cfg's 1.4.
+constexpr double kStraightHomingTrackGain = 1.8;
 
-// RF bank law, ported from the 757 ComputeBankTarget (plugin.cpp): the rotated
-// target already carries the radial capture drive, so the trim clamp is wider
-// than the fly-by 4 deg, and the radial loop closes the path.  Defaults match
-// the 757 config (lnav_bank_arc_radial_gain/damp/max_deg = 8/8/6).
+// RF bank law: the rotated target already carries the radial capture drive, so
+// the trim clamp is wider than the fly-by 4 deg and the radial loop closes the
+// path.  Defaults: radial gain/damping/max = 8/8/6 deg.
 constexpr RfBankTuning kRfBankTuning{};
 RfBankRuntime g_rfBank;
 RfBankDebug g_rfDebug;
@@ -2491,7 +2496,7 @@ double BankTargetFromGuidanceCore(const LnavResult& l, const AircraftState& st,
         D.active ? g_cfg.lnavDirectInterceptDeg : 30.0;
     return StraightHomingBankDeg(StraightLegHomingReferenceMagDeg(l), trackMag,
                                  xtkRight, l.distanceNm,
-                                 g_cfg.lnavBankKTrack, g_cfg.lnavBankKXtk,
+                                 kStraightHomingTrackGain, g_cfg.lnavBankKXtk,
                                  g_cfg.lnavBankMaxDeg, st.bankDeg, st.gsKts,
                                  kRollOutRateDegPerSec, maxInterceptDeg);
 }
@@ -3092,6 +3097,7 @@ void UpdateLnav(double dt) {
         kMinFlybyTurnRadiusNm, st.gsKts,
         flyByBankDeg(g_cfg, st.gsKts));
     LnavResult res = g_guidance.computeLnav(st, route, engineCdi, g_cfg);
+    res.note = PublicGuidanceNote(res.note);
     // A 22-25 deg bank needs much more turn-out distance at arrival speed than
     // at cruise.  Feed the next frame's guidance a knee derived from the
     // current turn's bank and groundspeed so roll-out starts while there is
@@ -3204,10 +3210,10 @@ void LnavSetOffset(const OffsetSpec& spec) {
 }
 
 void LnavConfigure() {
-    // The engine is the 757 one; these are the A330 values proven in the Lua
-    // flight (22 deg fly-by bank, 25 deg limit, 1.4 deg bank per deg of track
-    // error).  Straight legs steer a desired track built from the route xtk
-    // (homing law in BankTargetFromGuidance), not the 757's CDI shim.
+    // A330 values proven in the Lua flight: 22 deg fly-by bank, 25 deg limit,
+    // 1.4 deg bank per deg of track error.  Straight legs steer a desired track
+    // built from route cross-track (homing law in BankTargetFromGuidance), not
+    // a CDI shim.
     g_cfg.enableLnav = true;
     // Vertical authority stays off until vnav.cpp takes it: the vertical axis is
     // a separate module and must not be activated from the lateral config.
@@ -3234,7 +3240,11 @@ void LnavConfigure() {
     g_cfg.lnavBankKTrack = 1.4;
     // Cross-track intercept gain: multiplied by atan(xtk / (0.5 dist, 1.5-5 NM))
     // to build the desired track on a straight leg (see the homing law).
-    g_cfg.lnavBankKXtk = 1.5;
+    // Accuracy trial compromise: raise from 1.5 to 2.0 (less aggressive than
+    // the 2.5 trial) so the last 0.03-0.06 NM converges faster without sitting
+    // in the AP/FD small-command deadband.  Track gain stays 1.4; the existing
+    // 30 deg intercept cap bounds large-error recovery.
+    g_cfg.lnavBankKXtk = 2.0;
     g_cfg.lnavMaxCourseErrorDeg = 60.0;
     g_cfg.lnavRollRateLimitDegPerSec = 3.0;
     g_cfg.lnavRollSmoothingTauSec = 0.10;

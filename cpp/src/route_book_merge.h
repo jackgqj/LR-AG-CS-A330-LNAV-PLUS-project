@@ -158,12 +158,30 @@ RouteBookMergePlan PlanRouteBookMerge(const std::vector<Row>& oldRows,
     // The tracked row index is supplied only by the production caller; the
     // ident-only planner tests keep their historical behaviour unless they
     // opt in by passing it.
+    // A constraint pseudo-waypoint can sit between the active fix and its
+    // outgoing leg: live 2026-12-26 the page was PD302 / (LIM) / PIKAS1
+    // BRG288 13 / PD307.  Requiring newRows[1].leg missed that refresh and
+    // the old code replaced the book with a page that had no inbound leg.
+    // Accept any run of parenthesised placeholders before the first real leg;
+    // they stay in the merged suffix (newCut=1 only drops the duplicate fix).
+    bool newHasOutboundLeg = false;
+    for (int i = 1; i < static_cast<int>(newRows.size()); ++i) {
+        const Row& row = newRows[static_cast<size_t>(i)];
+        if (row.leg) {
+            newHasOutboundLeg = true;
+            break;
+        }
+        const std::string& id = row.ident;
+        const bool placeholder = id.size() >= 2 && id.front() == '(' &&
+                                 id.back() == ')';
+        if (!id.empty() && !placeholder) break;
+    }
     if (trackedActiveWptRow >= 0 &&
         trackedActiveWptRow < static_cast<int>(oldRows.size()) &&
         !oldRows[static_cast<size_t>(trackedActiveWptRow)].leg &&
         oldRows[static_cast<size_t>(trackedActiveWptRow)].ident == activeFix &&
         newRows.size() >= 2 && !newRows[0].leg &&
-        newRows[0].ident == activeFix && newRows[1].leg) {
+        newRows[0].ident == activeFix && newHasOutboundLeg) {
         int oldLeg = -1;
         for (int j = trackedActiveWptRow - 1; j >= 0; --j) {
             if (oldRows[static_cast<size_t>(j)].leg) {

@@ -1,4 +1,4 @@
-// vnav.h -- vertical guidance module (A333 NAV+).
+﻿// vnav.h -- vertical guidance module (A330 NAV+).
 //
 // LNAV writes FD roll / rudder trim; VNAV writes only the legacy FD pitch and
 // its own override while an established VNAV PTH descent is being tracked.

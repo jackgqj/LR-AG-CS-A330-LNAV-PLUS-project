@@ -1,5 +1,5 @@
-// Lightweight, per-airport CIFP RF lookup for A333 NAV+.
-// Independent of the FF757 airport database; no global CIFP scan is performed.
+// Lightweight, per-airport CIFP RF lookup for A330 NAV+.
+// Per-airport lookup only; no global CIFP scan is performed.
 
 #pragma once
 

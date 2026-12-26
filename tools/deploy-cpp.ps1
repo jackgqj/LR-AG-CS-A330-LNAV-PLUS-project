@@ -1,4 +1,4 @@
-# A333 NAV+ deploy (native C++ plugin)
+﻿# A330 NAV+ deploy (native C++ plugin)
 #
 # Deploys cpp\build\dist\64\win.xpl to <aircraft>\plugins\A333NavPlus\64\win.xpl
 # and moves the old xLua prototype out of the scanned tree so the two builds can
@@ -98,4 +98,4 @@ Write-Host "Deployed: $dstFile"
 Write-Host ("  {0}  win.xpl" -f $srcHash)
 if ($srcHash -ne $dstHash) { throw "Deployed hash does not match the build." }
 Write-Host ""
-Write-Host "Next X-Plane start: log at Output\A333NavPlus.log (check the '==== A333NAV+ build ... ====' header)."
+Write-Host "Next X-Plane start: log at Output\A333NavPlus.log (check the '==== A330NAV+ build ... ====' header)."

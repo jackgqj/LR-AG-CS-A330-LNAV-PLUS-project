@@ -112,7 +112,7 @@ void TestOutsideAndHealthyArc() {
 void TestClosedLoopRadialConvergence() {
     // Flat-earth host model of the logged short LEFT RF entry.  It deliberately
     // starts with the previous DIR leg's -18 deg bank and 256.9 deg track.  No
-    // X-Plane or 757 code is involved: polar kinematics + a 3 deg/s bank plant.
+// X-Plane or external code is involved: polar kinematics + a 3 deg/s bank plant.
     constexpr double radiusNm = 4.7;
     constexpr double gsKts = 159.0;  // S log gs=82 is m/s; guidance uses knots.
     constexpr double dt = 0.1;

@@ -1,4 +1,4 @@
-# A333 NAV+ restore
+﻿# A330 NAV+ restore
 # Removes the native plugin, re-enables the xLua prototype that deploy-cpp.ps1
 # parked in plugins\xlua\scripts.disabled, and verifies that no other file in
 # the xLua scripts tree changed since the newest backup manifest.

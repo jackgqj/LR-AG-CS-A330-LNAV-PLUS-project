@@ -1,4 +1,4 @@
-# A333 NAV+
+﻿# A330 NAV+
 
 [中文](#中文) · [English](#english)
 
@@ -10,19 +10,19 @@
 
 ### 特性
 
-- 复用 757LVNAVPlus 的引导引擎（`lvnv::Guidance`，位于 `cpp/vendor/lvnv`），A330 侧只做 I/O。
+- 内置 A330 横向/垂直引导引擎（`lvnv::Guidance`，位于 `cpp/vendor/lvnv`），由插件直接驱动 FD 坡度与尾舵协调。
 - 右座 MCDU（FMS2）FPLN 页面读取 + 自动翻页扫描，航路由页面重建。
 - 以 A330 GPS CDI（航向 / 距离 / 横差）作为横向源。
 - FD 坡度覆盖（`flight_director_roll` + `override_flightdir_roll`），尾舵配平协调。
 - 航段跟踪、DIR、HOLD 交接、RF 弧段。
 - 日志：`<X-Plane>/Output/A333NavPlus.log`。
 
-当前版本：`1.0.12-cpp`。
+当前版本：`1.0.19-cpp`。
 
 ### 使用方式
 
 1. 把发行包里的 `A333NavPlus` 文件夹整个放进机模的 `plugins` 目录，启动 X-Plane。
-2. 菜单 **A333 Nav+**：
+2. 菜单 **A330 Nav+**：
    - `Status window`：打开 / 关闭状态窗口（显示航路、航段与引导状态）。
    - `Write status to log`：把当前状态写进日志。
    - `Force GPS CDI`：强制使用 GPS CDI 作为横向源（开关）。
@@ -59,7 +59,7 @@
 - **HOLD 移交期间**：进入/离开 HOLD 的交接由飞机原生 LNAV 飞，插件会主动让出横向控制（日志 `HOLD handover … native LNAV`）；等 HOLD 后的航段被识别再从 native 取回。这段时间由原生 FMS 控制，当然应以 ND 为准。
 - **开启了 OFFSET**：插件飞的是偏移后的航路，FMS/ND 仍显示原航路，这是设计行为，见下面 OFFSET 条目。
 - **飞机机头与航迹不同**：侧风下需要偏流修正，`heading` 与 `track/course` 本来就不相等。判断是否跟线看飞机图标和实际轨迹相对航线的位置，不要只拿机头指向和航线比较。
-- **右座 FMS2 不在 FPLN 页或页面没扫全**：插件只知道它读到的航路。正常飞行请让右座 MCDU 保持在 FPLN 页面，并确认状态中活动点/下一段与 FMS 一致。
+- **右座 FMS2 不在 FPLN 页或页面没扫全**：插件只知道它读到的航路。正常飞行请让右座 MCDU 保持在 FPLN 页面，并确认状态中活动点/下一段与 FMS 一致。若右座离开 FPLN 超过约半秒，插件会主动释放横向控制、由 native LNAV 暂时接管（不再拿旧路书硬飞）；回到 FPLN 后会先重新完整扫描，再恢复插件控制。
 
 **什么时候才算异常？** 稳定直线段上仍长期明显偏离、活动点/下一段与 FMS 不一致、或方向相反。先在状态/日志看 `src`：正常应是 `ROUTE`；`src=ROUTE HOLD` 表示路书暂时不可用、插件在保持上一份有效航路；`LNAV hold: no route` 表示插件已退出、由 native LNAV 接管。偶发一两帧/一个转弯的差异通常等改出；持续保持旧航路或明显错误转向时，**先断开 AP 或关闭菜单 `Plugin: ENABLED` 改由原生系统/人工接管**，再保留日志中出问题前后数秒的 `L`、`S` 和 `E` 行（`track advance`、`track next nav refresh`、`route hold`、`BK merge` 等）排查，不要反复用 DIR 去“撞”一个暂时不一致的图线。
 
@@ -89,7 +89,7 @@ OFFSET 仍是**实验功能**，不是 FMS 的原生偏移程序。它只平移�
 | --- | --- |
 | `cpp/src` | 插件源码（`a333_plugin.cpp` 为 XPLM 外壳，`lnav.cpp` / `vnav.cpp` 为引导，`offset*.h` 为航路平移几何） |
 | `cpp/tests` | 宿主单元测试（`vnav_test.cpp`，不依赖 XPLM） |
-| `cpp/vendor/lvnv` | 757LVNAVPlus 引导引擎 |
+| `cpp/vendor/lvnv` | 横向/垂直引导引擎（`lvnv::Guidance`） |
 | `tools` | 部署与分析脚本 |
 
 ### 构建与测试
@@ -130,19 +130,19 @@ A native XPLM plugin for the **Calibra / AG / LR A330-200** in X-Plane 12, provi
 
 ### Features
 
-- Reuses the 757LVNAVPlus guidance engine (`lvnv::Guidance`, in `cpp/vendor/lvnv`) unchanged; the A330 side only does I/O.
+- Built-in A330 lateral/vertical guidance engine (`lvnv::Guidance`, in `cpp/vendor/lvnv`); the plugin drives the FD roll and rudder trim directly.
 - Reads the right-hand MCDU (FMS2) FPLN pages with an automatic page scan and rebuilds the route from them.
 - Uses the A330 GPS CDI (course / distance / cross-track) as the lateral source.
 - FD roll override (`flight_director_roll` + `override_flightdir_roll`) and rudder trim turn coordination.
 - Leg tracking, DIR, HOLD handover, RF arcs.
 - Log: `<X-Plane>/Output/A333NavPlus.log`.
 
-Current version: `1.0.12-cpp`.
+Current version: `1.0.19-cpp`.
 
 ### Usage
 
 1. Copy the whole `A333NavPlus` folder from the release package into the aircraft's `plugins` directory and start X-Plane.
-2. Menu **A333 Nav+**:
+2. Menu **A330 Nav+**:
    - `Status window` — open / close the status window (route, leg and guidance state).
    - `Write status to log` — dump the current state to the log.
    - `Force GPS CDI` — force the GPS CDI as the lateral source (toggle).
@@ -179,7 +179,7 @@ The plugin does not steer by copying ND pixels. It reads the right-hand MCDU FPL
 - **HOLD handover**: entering/leaving HOLD is flown by the aircraft's native LNAV. The plugin deliberately hands lateral control over (`HOLD handover … native LNAV`) and takes it back only after the post-hold leg is recognised. During that period the native FMS is flying and the ND is the authority.
 - **OFFSET active**: the plugin flies the shifted path while the FMS/ND keeps showing the original route — by design; see the OFFSET FAQ below.
 - **Heading is not track**: in a crosswind the nose (`heading`) is crabbed against the course. Judge tracking by the aircraft symbol/trail relative to the route, not just by where the nose points.
-- **Right-seat FMS2 is not on FPLN, or the page was not fully scanned**: the plugin only knows the route it could read. Keep the right-hand MCDU on its FPLN pages in normal flight and confirm that the active/next waypoint matches the FMS.
+- **Right-seat FMS2 is not on FPLN, or the page was not fully scanned**: the plugin only knows the route it could read. Keep the right-hand MCDU on its FPLN pages in normal flight and confirm that the active/next waypoint matches the FMS. If the right seat stays away from FPLN for more than about half a second, the plugin releases lateral control so native LNAV temporarily takes over instead of flying a stale book; on returning to FPLN it completes a fresh scan before re-engaging.
 
 **When is it abnormal?** Persistent visible deviation on a stable straight leg, an active/next waypoint disagreeing with the FMS, or steering the wrong way. Check `src` in the status window/log first: normal is `ROUTE`; `src=ROUTE HOLD` means the route book is temporarily unusable and the plugin is keeping the last valid route; `LNAV hold: no route` means the plugin has handed back to native LNAV. A brief difference for one turn normally resolves during roll-out. If it stays on the old route or turns clearly the wrong way, **disconnect the AP or switch off `Plugin: ENABLED` in the menu so the native system/manual control takes over**, then preserve the log: the `L`, `S` and `E` lines for a few seconds around the event (`track advance`, `track next nav refresh`, `route hold`, `BK merge`, etc.). Do not keep pressing DIR simply to chase a momentarily different drawing.
 
@@ -209,7 +209,7 @@ OFFSET is still **experimental** and is not an FMS-native offset procedure. It s
 | --- | --- |
 | `cpp/src` | Plugin sources (`a333_plugin.cpp` is the XPLM shell, `lnav.cpp` / `vnav.cpp` the guidance, `offset*.h` the offset geometry) |
 | `cpp/tests` | Host unit tests (`vnav_test.cpp`, no XPLM dependency) |
-| `cpp/vendor/lvnv` | 757LVNAVPlus guidance engine |
+| `cpp/vendor/lvnv` | Lateral/vertical guidance engine (`lvnv::Guidance`) |
 | `tools` | Deploy and analysis scripts |
 
 ### Build and test

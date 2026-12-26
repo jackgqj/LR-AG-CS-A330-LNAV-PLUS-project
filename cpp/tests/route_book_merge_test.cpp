@@ -378,6 +378,43 @@ void TestSequenceRefreshKeepsTrackedActiveInbound() {
           "a tracked row that is a leg (not the active fix) must not enter this merge");
 }
 
+// Live 2026-12-26: the fresh page started at the tracked active fix PD302,
+// then had the constraint pseudo-waypoint (LIM) BEFORE its outgoing leg:
+// PD302 / (LIM) / PIKAS1 BRG288 13 / PD307.  The fix must still be preserved;
+// requiring newRows[1].leg wrongly rejected this page and dropped the route.
+void TestRefreshKeepsTrackedActiveThroughPlaceholder() {
+    const std::vector<Row> oldRows = {
+        Wpt("PD311"), Leg(), Wpt("PD302"), Leg(), Wpt("PD307"),
+    };
+    const std::vector<Row> newRows = {
+        Wpt("PD302"), Wpt("(LIM)"), Leg(), Wpt("PD307"), Leg(),
+        Wpt("SS303"),
+    };
+    const int trackedRow = 2;
+    const RouteBookMergePlan plan =
+        PlanRouteBookMerge(oldRows, newRows, "PD302", false, trackedRow);
+    Check(plan.action == RouteBookMergeAction::Extend,
+          "a placeholder between active fix and its outbound leg must not lose the active leg");
+    Check(plan.oldCut == trackedRow + 1 && plan.newCut == 1,
+          "merge must retain old rows through PD302 and append the placeholder plus fresh leg");
+    const std::vector<Row> merged =
+        ApplyRouteBookMerge(oldRows, newRows, plan);
+    Check(merged.size() == 8, "three old prefix rows plus five fresh suffix rows expected");
+    Check(merged[1].leg && merged[2].ident == "PD302" &&
+              FindRouteWaypoint(merged, "PD302") == trackedRow,
+          "PD302 must keep its original inbound leg and row");
+    Check(merged[3].ident == "(LIM)" && merged[4].leg &&
+              NextFix(merged, "PD302") == "PD307",
+          "the constraint placeholder must be kept and PD302 must still lead to PD307");
+    Check(NextFix(merged, "PD307") == "SS303",
+          "fresh downstream after the retained active fix must remain usable");
+    int activeCount = 0;
+    for (const Row& row : merged) {
+        if (!row.leg && row.ident == "PD302") ++activeCount;
+    }
+    Check(activeCount == 1, "the active fix must not be duplicated in the merged book");
+}
+
 } // namespace
 
 int main() {
@@ -392,6 +429,7 @@ int main() {
     TestTailStallSplicesFreshCapture();
     TestTailStallKeepsHealthyTail();
     TestSequenceRefreshKeepsTrackedActiveInbound();
+    TestRefreshKeepsTrackedActiveThroughPlaceholder();
     if (failures != 0) {
         std::fprintf(stderr, "%d route book merge test(s) failed\n", failures);
         return 1;

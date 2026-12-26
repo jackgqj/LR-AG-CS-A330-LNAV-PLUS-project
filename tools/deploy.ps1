@@ -1,4 +1,4 @@
-# A333 NAV+ deploy
+﻿# A330 NAV+ deploy
 # Copies src\A333.navplus into the aircraft xLua scripts tree.
 # Backs up the whole scripts tree (zip + SHA256 manifest) before touching anything.
 # The add-on only ADDS one script folder; no existing file or ACF is modified.
@@ -50,4 +50,4 @@ Get-ChildItem $dst -File | ForEach-Object {
     Write-Host ("  {0}  {1}" -f $h, $_.Name)
 }
 Write-Host ""
-Write-Host "Next X-Plane start: log at Output\A333NavPlus.log (fallback: Log.txt, prefix A333NAV+)."
+Write-Host "Next X-Plane start: log at Output\A333NavPlus.log (fallback: Log.txt, prefix A330NAV+)."

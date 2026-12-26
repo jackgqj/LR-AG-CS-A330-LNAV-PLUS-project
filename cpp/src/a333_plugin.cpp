@@ -1,16 +1,16 @@
 ﻿//*************************************************************************************--
 //* A330 NAV+ for the Calibra/AG/LR A330-200 -- native XPLM plugin
 //*
-//* Reuses the 757LVNAVPlus guidance engine (lvnv::Guidance) unchanged and keeps
-//* the A330 I/O that was proven in flight with the xLua prototype:
+//* Uses the built-in lvnv::Guidance lateral/vertical engine and keeps the A330
+//* I/O that was proven in flight with the xLua prototype:
 //*   - right-hand MCDU (FMS2) FPLN page read + auto page scan
 //*   - A330 GPS CDI (course / distance / cross-track) as the lateral source
 //*   - FD roll override (legacy flight_director_roll + override_flightdir_roll)
 //*
 //* The route snapshot is rebuilt from the FPLN page: the active fix sits at the
 //* FMS remaining distance on the current course, the next fix at the next leg's
-//* course/distance.  guidance.cpp then flies the same fly-by corner it flies on
-//* the 757, including the turn-lead arc that the Lua prototype had to hand-roll.
+//* course/distance.  guidance.cpp then flies the fly-by corner geometry,
+//* including the turn-lead arc that the Lua prototype had to hand-roll.
 //*
 //* Log: <X-Plane>/Output/A333NavPlus.log
 //**************************************************************************************--
@@ -50,7 +50,7 @@ namespace {
 using namespace lvnv;
 using namespace a333;
 
-constexpr const char* kBuild = "1.0.12-cpp";
+constexpr const char* kBuild = "1.0.19-cpp";
 constexpr const char* kLogName = "A333NavPlus.log";
 
 //*************************************************************************************--
@@ -427,13 +427,23 @@ struct ScanState {
     std::map<int, std::string> scanSigs;   // running scan
     // Page (1-based, relative to where the scan started) that holds the active
     // leg: the scan returns here instead of page 1, so the pilot keeps seeing
-    // the active waypoint (FF757 cdu_reader behaviour).
+    // the active waypoint.
     int activePage = 1;
     bool available = false;
     // CDI course/distance seen by the previous idle check, used to notice an FMS
     // sequence while a DIR is active (see UpdateScan).
     double prevDirCourse = 0.0;
     double prevDirDist = 0.0;
+    // Right-seat FMS2 left its FPLN pages.  The route book cannot be refreshed
+    // while that is true, so lateral guidance is handed back to native LNAV
+    // instead of flying an incomplete/stale book (live 2026-12-20: FMS2 stayed
+    // on DEST APPR from t=4978 to the end, the book ended at UU505 with no next
+    // leg, and the aircraft kept 114 deg while the FMS had sequenced to 024).
+    // sourceLostT measures how long it has been unavailable; sourceRescan is
+    // set when it returns so a fresh full scan completes before re-engaging.
+    double sourceLostT = -1.0;
+    bool sourceUnavailable = false;
+    bool sourceRescan = false;
 };
 
 ScanState S;
@@ -542,11 +552,29 @@ void UpdateScan() {
     const double now = g_clock;
 
     if (S.state == 0) {
-        if (now - S.last < 5.0) return;
-        // No on-ground gate: the 757 reference scans the CDU before takeoff so
-        // the route is pre-built when LNAV engages, and so is this.
+        // No on-ground gate: the CDU is scanned before takeoff so the route is
+        // pre-built when LNAV engages.
         const CduRows rows = ReadCdu(R.cdu2);
-        if (rows.empty() || rows[0].find("FROM") == std::string::npos) return;
+        const bool rightOnFpln =
+            !rows.empty() && rows[0].find("FROM") != std::string::npos;
+        if (!rightOnFpln) {
+            if (S.sourceLostT < 0.0) S.sourceLostT = now;
+            if (!S.sourceUnavailable && now - S.sourceLostT >= 0.5) {
+                S.sourceUnavailable = true;
+                Logf("E,t=%.1f,FMS2 left FPLN page; lateral LNAV released to native until FPLN returns",
+                     g_clock);
+            }
+            return;
+        }
+        if (S.sourceUnavailable && !S.sourceRescan) {
+            // Returning to FPLN is not enough: the cached pageSigs are from the
+            // old scan, so force a complete scan before releasing the hold.
+            S.sourceRescan = true;
+            Logf("E,t=%.1f,FMS2 FPLN page returned; scanning before lateral re-engage",
+                 g_clock);
+        }
+        S.sourceLostT = -1.0;
+        if (now - S.last < 5.0 && !S.sourceRescan) return;
         // Rescan ONLY when a waypoint changed: the displayed page's content
         // signature must match one of the pages captured by the last scan.
         // Course movement, UTC/SPD/ALT updates and elapsed time are ignored
@@ -582,7 +610,7 @@ void UpdateScan() {
         S.prevDirCourse = cdiCourse;
         S.prevDirDist = cdiDist;
         const bool firstScan = S.pageSigs.empty();
-        if (!firstScan && known && !dirSeq && !tailSeq) return;
+        if (!firstScan && known && !dirSeq && !tailSeq && !S.sourceRescan) return;
         if (dirSeq) Logf("E,t=%.1f,SCAN forced (DIR sequence gc=%.1f gd=%.2f)",
                          g_clock, cdiCourse, cdiDist);
         if (tailSeq) Logf("E,t=%.1f,SCAN forced (no next leg gc=%.1f gd=%.2f)",
@@ -661,6 +689,12 @@ void UpdateScan() {
         S.pageSigs = S.scanSigs;
         Logf("SCAN complete,pages=%d,rows=%d,valid=%d",
              g_scanDonePages, g_scanDoneRows, g_scanDoneValid ? 1 : 0);
+        if (S.sourceUnavailable) {
+            S.sourceUnavailable = false;
+            S.sourceRescan = false;
+            Logf("E,t=%.1f,FMS2 FPLN rescan complete; lateral guidance restored",
+                 g_clock);
+        }
         S.state = 0;
         S.last = now;
     }
@@ -674,7 +708,7 @@ void OffsetWriteFile(const OffsetSpec& spec) {
     if (g_offsetPath.empty()) return;
     std::FILE* f = std::fopen(g_offsetPath.c_str(), "w");
     if (!f) return;
-    std::fprintf(f, "# A333 Nav+ OFFSET (read-only from the left CDU)\n");
+    std::fprintf(f, "# A330 Nav+ OFFSET (read-only from the left CDU)\n");
     std::fprintf(f,
                  "dist=%.1f\nside=%c\nangle=%.0f\nstart=%s\nend=%s\narmed=%d\nactive=%d\n",
                  spec.distNm, spec.side, spec.angleDeg, spec.startWpt.c_str(),
@@ -1339,7 +1373,10 @@ float FlightLoopCallback(float sinceLastCall, float, int, void*) {
 
     UpdateScan();
     OffsetUpdate(dt);
-    LnavUpdate(dt, g_page, g_pageValid, g_forceCdi, g_disabled);
+    // Only the lateral channel is held while FMS2 is away from FPLN; VNAV is
+    // independent and keeps its own enable state.
+    LnavUpdate(dt, g_page, g_pageValid, g_forceCdi,
+               g_disabled || S.sourceUnavailable);
     VnavUpdate(dt, g_disabled);
     FmsProbeTick(dt);
 
@@ -1354,8 +1391,8 @@ XPLMFlightLoopID g_flightLoop = nullptr;
 XPLMMenuID g_menu = nullptr;
 
 //*************************************************************************************--
-//* STATUS WINDOW (same idea as the 757 reference: translucent text panel,
-//* toggled from Plugins -> A333 Nav+)
+//* STATUS WINDOW (translucent text panel,
+//* toggled from Plugins -> A330 Nav+)
 //*************************************************************************************--
 
 void DrawText(int x, int y, const char* text, float r, float g, float b) {
@@ -1441,10 +1478,10 @@ void DrawStatusWindow(XPLMWindowID window, void*) {
     int y = top - 20;
     char buf[512];
 
-    std::snprintf(buf, sizeof(buf), "A333 Nav+  v%s", kBuild);
+    std::snprintf(buf, sizeof(buf), "A330 Nav+  v%s", kBuild);
     DrawText(x, y, buf, 0.55f, 0.85f, 1.0f);
     y -= lineH;
-    DrawText(x, y, "757 guidance engine + A330 MCDU/GPS I/O", 0.75f, 0.75f, 0.75f);
+    DrawText(x, y, "A330 LNAV/VNAV guidance + MCDU/GPS I/O", 0.75f, 0.75f, 0.75f);
     y -= lineH;
     std::snprintf(buf, sizeof(buf), "Aircraft: %s", g_acfPath.c_str());
     DrawText(x, y, buf, 0.75f, 0.75f, 0.75f);
@@ -1622,7 +1659,7 @@ void DrawStatusWindow(XPLMWindowID window, void*) {
                   ln.note.empty() ? "-" : ln.note.c_str());
     DrawText(x, y, buf, 0.75f, 0.75f, 0.75f);
 
-    std::snprintf(buf, sizeof(buf), "Menu: Plugins -> A333 Nav+");
+    std::snprintf(buf, sizeof(buf), "Menu: Plugins -> A330 Nav+");
     DrawText(left + 10, bottom + 10, buf, 0.65f, 0.65f, 0.65f);
 }
 
@@ -1653,7 +1690,7 @@ void CreateStatusWindow() {
 
     g_window = XPLMCreateWindowEx(&params);
     if (g_window) {
-        XPLMSetWindowTitle(g_window, "A333 Nav+");
+        XPLMSetWindowTitle(g_window, "A330 Nav+");
         XPLMSetWindowIsVisible(g_window, g_windowVisible ? 1 : 0);
     } else {
         Logf("could not create status window");
@@ -1704,11 +1741,11 @@ void MenuHandler(void*, void* item) {
 //*************************************************************************************--
 
 PLUGIN_API int XPluginStart(char* outName, char* outSig, char* outDesc) {
-    std::snprintf(outName, 256, "%s", "A333 Nav+");
+    std::snprintf(outName, 256, "%s", "A330 Nav+");
     std::snprintf(outSig, 256, "%s", "a333.navplus");
     std::snprintf(outDesc, 1024, "%s",
-                  "LNAV/VNAV guidance for the Calibra A330-200 (757 guidance "
-                  "engine, A330 MCDU/GPS I/O).");
+                  "LNAV/VNAV guidance for the Calibra A330-200 with A330 "
+                  "MCDU/GPS I/O.");
 
     OpenLog();
     BindRefs();
@@ -1719,7 +1756,7 @@ PLUGIN_API int XPluginStart(char* outName, char* outSig, char* outDesc) {
     g_nav.startAsyncPreload();
     Logf("navdb: loading Custom Data/earth_fix.dat in background");
 
-    g_menu = XPLMCreateMenu("A333 Nav+", nullptr, 0, MenuHandler, nullptr);
+    g_menu = XPLMCreateMenu("A330 Nav+", nullptr, 0, MenuHandler, nullptr);
     if (g_menu) {
         XPLMAppendMenuItem(g_menu, "Status window",
                            reinterpret_cast<void*>(static_cast<std::intptr_t>(1)), 0);
